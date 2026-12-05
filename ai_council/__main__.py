@@ -6,6 +6,7 @@ import unicodedata
 
 from .benchmark import benchmark
 from .providers import Codex, Ollama, ProviderError, find_codex
+from .requirements import PRIORITIES, REVIEW_STATUSES, extract_requirements, manual_requirements
 from .sessions import open_store
 from .workflow import run_council, validate_task
 from .workload import WorkloadBusy, local_workload
@@ -23,6 +24,12 @@ def _terminal_text(value):
     )
 
 
+def _read_task(value):
+    task = sys.stdin.read(3001) if value == "-" else value
+    validate_task(task)
+    return task
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Run a local or hybrid prompt-engineering council.")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -30,6 +37,21 @@ def main(argv=None):
     commands.add_parser("history", help="List recent sessions from the local database.")
     show = commands.add_parser("show", help="Read a session and its completed stages.")
     show.add_argument("session_id")
+    prepare = commands.add_parser("prepare", help="Save a requirements draft for review before running.")
+    prepare.add_argument("task", help="Task text. Pass '-' to read the task from stdin.")
+    prepare.add_argument("--model", required=True, help="Local model for extraction and subsequent workflow.")
+    prepare.add_argument("--requirement", action="append", help="Enter an explicit requirement. Repeat for more.")
+    prepare.add_argument("--timeout", type=int, default=120, help="Provider timeout in seconds (default: 120).")
+    revise = commands.add_parser("revise", help="Apply a user correction as a new requirements revision.")
+    revise.add_argument("session_id")
+    revise.add_argument("--revision", type=int, required=True, help="Current revision shown by prepare or show.")
+    edit = revise.add_mutually_exclusive_group(required=True)
+    edit.add_argument("--requirement-id", help="Requirement to correct, for example R001.")
+    edit.add_argument("--add", help="Original text of a requirement to add.")
+    revise.add_argument("--interpretation")
+    revise.add_argument("--priority", choices=PRIORITIES)
+    revise.add_argument("--acceptance-criterion")
+    revise.add_argument("--status", choices=REVIEW_STATUSES)
     bench = commands.add_parser("benchmark", help="Benchmark selected local models sequentially.")
     bench.add_argument("--model", action="append", required=True, help="Ollama model. Repeat for more models.")
     bench.add_argument("--context", type=int, action="append", choices=(4096, 8192, 16384, 32768),
@@ -38,10 +60,12 @@ def main(argv=None):
                        help="Measured dedicated capacity used to assess an explicitly requested 32K context.")
     bench.add_argument("--timeout", type=int, default=180, help="Provider timeout in seconds (default: 180).")
     run = commands.add_parser("run", help="Generate an implementation prompt.")
-    run.add_argument("task", help="Task text. Pass '-' to read the task from stdin.")
-    run.add_argument("--model", required=True, help="Exact Ollama model name from the models command.")
+    run.add_argument("task", nargs="?", help="Task text for a direct run. Pass '-' to read the task from stdin.")
+    run.add_argument("--session-id", help="Run a prepared session.")
+    run.add_argument("--revision", type=int, help="Approve this exact revision of the prepared session.")
+    run.add_argument("--model", help="Ollama model. Defaults to the saved model for a prepared session.")
     run.add_argument("--allow-cloud", action="store_true", help=(
-        "Send the task and local model outputs to ChatGPT through Codex. "
+        "Send the task, approved requirement entries if present, and local model outputs through Codex. "
         "Each payload is shown on stderr before it is sent. Up to two Codex calls."
     ))
     run.add_argument("--codex-exe", help="Path to the native Codex executable, if it is not found automatically.")
@@ -68,8 +92,29 @@ def main(argv=None):
                 raise ValueError("Session not found.")
             print(json.dumps(result, indent=2))
             return 0
+        if options.command == "revise":
+            with open_store() as store:
+                store.revise_requirements(
+                    options.session_id, options.revision, requirement_id=options.requirement_id,
+                    addition=options.add, interpretation=options.interpretation, priority=options.priority,
+                    acceptance_criterion=options.acceptance_criterion, status=options.status,
+                )
+                result = store.get(options.session_id)
+            print(json.dumps(result, indent=2))
+            return 0
         if not 1 <= options.timeout <= 900:
             parser.error("--timeout must be between 1 and 900 seconds")
+        if options.command == "prepare":
+            task = _read_task(options.task)
+            if options.requirement:
+                entries = manual_requirements(options.requirement)
+            else:
+                with local_workload():
+                    entries = extract_requirements(task, Ollama(options.model, options.timeout))
+            with open_store() as store:
+                result = store.get(store.prepare(task, options.model, entries))
+            print(json.dumps(result, indent=2))
+            return 0
         if options.command == "benchmark":
             with local_workload():
                 result = benchmark(options.model, options.context or [4096, 8192, 16384], options.timeout,
@@ -78,19 +123,51 @@ def main(argv=None):
             return 0 if result["complete"] else 1
         if (options.codex_exe or options.codex_model or options.codex_effort) and not options.allow_cloud:
             parser.error("Codex options require --allow-cloud")
-        task = sys.stdin.read(3001) if options.task == "-" else options.task
-        validate_task(task)
-        local = Ollama(options.model, options.timeout)
+        if options.session_id is None:
+            if options.task is None or not options.model or options.revision is not None:
+                parser.error("A direct run requires task text and --model. Use --revision with --session-id.")
+            task = _read_task(options.task)
+        elif options.task is not None or options.revision is None or options.revision < 1:
+            parser.error("A prepared run requires --session-id and a positive --revision, without task text.")
         cloud = None
         if options.allow_cloud:
             cloud = Codex(find_codex(options.codex_exe), options.codex_model, options.timeout, options.codex_effort)
+        entries = None
+        model = options.model
         with local_workload(), open_store() as store:
             store.mark_interrupted()
-            with store.session(task, options.model, options.codex_model, hybrid=cloud is not None) as session:
+            if options.session_id is not None:
+                saved = store.get(options.session_id)
+                if saved is None or saved["status"] != "draft" or saved["registry"] is None:
+                    raise ValueError("Prepared draft session not found.")
+                if saved["registry"]["revision"] != options.revision:
+                    raise ValueError("The requirements revision changed. Review the current intake before running.")
+                task = saved["task"]
+                model = options.model or saved["local_model"]
+                entries = saved["registry"]["entries"]
+            local = Ollama(model, options.timeout)
+            with store.session(
+                task, model, options.codex_model, hybrid=cloud is not None,
+                prepared_id=options.session_id, revision=options.revision,
+            ) as session:
                 session_id, save = session
                 print(f"Session {session_id}", file=sys.stderr)
-                result = run_council(task, local, cloud, _preview_cloud if cloud else None, checkpoint=save)
-        result["session_id"] = session_id
+                result = run_council(
+                    task, local, cloud, _preview_cloud if cloud else None, checkpoint=save, requirements=entries,
+                )
+            result["session_id"] = session_id
+            if entries is not None:
+                saved = store.get(session_id)
+                latest_revision = saved["registry"]["revision"]
+                result.update(
+                    requirements_revision=options.revision, requirements=entries,
+                    latest_requirements_revision=latest_revision, stale_stages=saved["stale_stages"],
+                )
+                if saved["stale_stages"]:
+                    print(
+                        f"Result used revision {options.revision}. Requirements are now at revision {latest_revision}.",
+                        file=sys.stderr,
+                    )
         print(json.dumps(result, indent=2) if options.json else _terminal_text(result["final"]))
         return 0
     except (ProviderError, ValueError) as error:

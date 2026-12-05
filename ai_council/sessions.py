@@ -5,9 +5,28 @@ import sqlite3
 from uuid import uuid4
 
 from .providers import ProviderError
+from .requirements import revise_entries
 
 
 DATABASE = Path(__file__).resolve().parents[1] / ".council-local" / "council.sqlite3"
+SCHEMA_VERSION = 2
+
+
+def _check_v1_schema(connection):
+    tables = {row["name"] for row in connection.execute(
+        "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*'"
+    )}
+    expected = {
+        "sessions": ("id", "task", "mode", "local_model", "codex_model", "status", "error", "created_at"),
+        "steps": ("session_id", "stage", "data"),
+    }
+    if tables != set(expected) or any(
+        tuple(row["name"] for row in connection.execute(
+            "SELECT name FROM pragma_table_info(?) ORDER BY cid", (table,),
+        )) != columns
+        for table, columns in expected.items()
+    ):
+        raise ValueError("Unrecognized database schema at the AI Council storage path.")
 
 
 @contextmanager
@@ -16,7 +35,7 @@ def open_store(path: Path = DATABASE):
     with closing(sqlite3.connect(path)) as connection:
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys=ON")
-        if connection.execute("PRAGMA user_version").fetchone()[0] != 1:
+        if connection.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
             with connection:
                 connection.execute("BEGIN IMMEDIATE")
                 version = connection.execute("PRAGMA user_version").fetchone()[0]
@@ -45,8 +64,21 @@ def open_store(path: Path = DATABASE):
                             PRIMARY KEY (session_id, stage)
                         )
                     """)
-                    connection.execute("PRAGMA user_version=1")
-                elif version != 1:
+                    version = 1
+                if version == 1:
+                    _check_v1_schema(connection)
+                    connection.execute("ALTER TABLE sessions ADD COLUMN requirements_revision INTEGER")
+                    connection.execute("""
+                        CREATE TABLE requirement_versions (
+                            session_id TEXT NOT NULL REFERENCES sessions(id),
+                            revision INTEGER NOT NULL,
+                            entries TEXT NOT NULL,
+                            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                            PRIMARY KEY (session_id, revision)
+                        )
+                    """)
+                    connection.execute("PRAGMA user_version=2")
+                elif version != SCHEMA_VERSION:
                     raise ValueError(f"Unsupported AI Council database schema {version}.")
         yield SessionStore(connection)
 
@@ -56,14 +88,26 @@ class SessionStore:
         self.connection = connection
 
     @contextmanager
-    def session(self, task: str, local_model: str, codex_model: str | None, *, hybrid: bool):
-        session_id = uuid4().hex
+    def session(self, task: str, local_model: str, codex_model: str | None, *, hybrid: bool,
+                prepared_id: str | None = None, revision: int | None = None):
+        session_id = prepared_id if prepared_id is not None else uuid4().hex
+        mode = "hybrid" if hybrid else "local"
         with self.connection:
-            self.connection.execute(
-                "INSERT INTO sessions(id, task, mode, local_model, codex_model, status) "
-                "VALUES (?, ?, ?, ?, ?, 'running')",
-                (session_id, task, "hybrid" if hybrid else "local", local_model, codex_model),
-            )
+            if prepared_id is None:
+                self.connection.execute(
+                    "INSERT INTO sessions(id, task, mode, local_model, codex_model, status) "
+                    "VALUES (?, ?, ?, ?, ?, 'running')",
+                    (session_id, task, mode, local_model, codex_model),
+                )
+            else:
+                updated = self.connection.execute("""
+                    UPDATE sessions
+                    SET mode=?, local_model=?, codex_model=?, status='running', requirements_revision=?
+                    WHERE id=? AND task=? AND status='draft'
+                        AND ?=(SELECT max(revision) FROM requirement_versions WHERE session_id=?)
+                """, (mode, local_model, codex_model, revision, session_id, task, revision, session_id))
+                if updated.rowcount != 1:
+                    raise ValueError("The session is not a draft at that revision. Review the current intake.")
         try:
             yield session_id, lambda step: self._checkpoint(session_id, step)
         except BaseException as error:
@@ -74,6 +118,37 @@ class SessionStore:
                     detail = str(error) if isinstance(error, ProviderError) else "Council execution failed."
                     self._set_terminal_state(session_id, "failed", detail)
             raise
+
+    def prepare(self, task: str, local_model: str, entries: list[dict]) -> str:
+        session_id = uuid4().hex
+        with self.connection:
+            self.connection.execute(
+                "INSERT INTO sessions(id, task, mode, local_model, status) VALUES (?, ?, 'local', ?, 'draft')",
+                (session_id, task, local_model),
+            )
+            self._insert_requirement_version(session_id, 1, entries)
+        return session_id
+
+    def revise_requirements(self, session_id: str, expected_revision: int, **changes) -> int:
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            latest = self.connection.execute(
+                "SELECT revision, entries FROM requirement_versions "
+                "WHERE session_id=? ORDER BY revision DESC LIMIT 1", (session_id,),
+            ).fetchone()
+            if latest is None:
+                raise ValueError("Session has no requirements registry.")
+            if latest["revision"] != expected_revision:
+                raise ValueError("The requirements revision changed. Review the current intake before editing.")
+            entries = revise_entries(json.loads(latest["entries"]), **changes)
+            self._insert_requirement_version(session_id, expected_revision + 1, entries)
+        return expected_revision + 1
+
+    def _insert_requirement_version(self, session_id: str, revision: int, entries: list[dict]):
+        self.connection.execute(
+            "INSERT INTO requirement_versions(session_id, revision, entries) VALUES (?, ?, ?)",
+            (session_id, revision, json.dumps(entries)),
+        )
 
     def mark_interrupted(self):
         with self.connection:
@@ -112,5 +187,19 @@ class SessionStore:
                     "SELECT data FROM steps WHERE session_id=? ORDER BY rowid", (session_id,)
                 )
             ]
+            history = [
+                {"revision": version["revision"], "created_at": version["created_at"],
+                 "entries": json.loads(version["entries"])}
+                for version in self.connection.execute(
+                    "SELECT revision, entries, created_at FROM requirement_versions "
+                    "WHERE session_id=? ORDER BY revision", (session_id,),
+                )
+            ]
         final = steps[-1]["text"] if row["status"] == "complete" else None
-        return {**dict(row), "steps": steps, "final": final}
+        registry = history[-1] if history else None
+        stale = registry is not None and row["requirements_revision"] not in (None, registry["revision"])
+        return {
+            **dict(row), "steps": steps, "final": final, "registry": registry,
+            "requirement_history": history,
+            "stale_stages": [step["stage"] for step in steps] if stale else [],
+        }
