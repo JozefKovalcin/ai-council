@@ -10,7 +10,7 @@ from unittest.mock import patch
 from ai_council.__main__ import main
 from ai_council.providers import Generation, ProviderError
 from ai_council.requirements import extract_requirements, manual_requirements
-from ai_council.sessions import open_store
+from ai_council.sessions import SCHEMA_VERSION, open_store
 from ai_council.workflow import run_council
 
 
@@ -119,7 +119,7 @@ class RequirementStoreTests(unittest.TestCase):
         conn.close()
         with open_store(self.path) as store:
             session = store.get("old")
-            self.assertEqual(store.connection.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(store.connection.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
         self.assertEqual(session["final"], "old result")
         self.assertIsNone(session["registry"])
 

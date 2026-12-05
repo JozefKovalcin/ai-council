@@ -5,6 +5,7 @@ import sys
 import unicodedata
 
 from .benchmark import benchmark
+from .evidence import VERIFICATION_STATUSES
 from .providers import Codex, Ollama, ProviderError, find_codex
 from .requirements import PRIORITIES, REVIEW_STATUSES, extract_requirements, manual_requirements
 from .sessions import open_store
@@ -52,6 +53,22 @@ def main(argv=None):
     revise.add_argument("--priority", choices=PRIORITIES)
     revise.add_argument("--acceptance-criterion")
     revise.add_argument("--status", choices=REVIEW_STATUSES)
+    evidence = commands.add_parser("evidence", help="Record and review local evidence.")
+    evidence_commands = evidence.add_subparsers(dest="action", required=True)
+    references = evidence_commands.add_parser("list", help="Recheck evidence for a requirements revision.")
+    attach = evidence_commands.add_parser("add", help="Attach a local file and line range to a requirement.")
+    decision = evidence_commands.add_parser("verify", help="Record a human verification decision.")
+    for action in (references, attach, decision):
+        action.add_argument("session_id")
+        action.add_argument("--revision", type=int, required=action is not references)
+    attach.add_argument("--requirement-id", required=True)
+    attach.add_argument("--file", required=True, help="UTF-8 file path relative to the project root.")
+    attach.add_argument("--start-line", required=True, type=int)
+    attach.add_argument("--end-line", type=int, help="Inclusive ending line. Defaults to the starting line.")
+    decision.add_argument("--requirement-id", required=True)
+    decision.add_argument("--status", choices=VERIFICATION_STATUSES, required=True)
+    decision.add_argument("--evidence", action="append", default=[], help="Evidence ID. Repeat to cite more.")
+    decision.add_argument("--note", required=True, help="Why the selected status applies to this requirement.")
     bench = commands.add_parser("benchmark", help="Benchmark selected local models sequentially.")
     bench.add_argument("--model", action="append", required=True, help="Ollama model. Repeat for more models.")
     bench.add_argument("--context", type=int, action="append", choices=(4096, 8192, 16384, 32768),
@@ -88,8 +105,28 @@ def main(argv=None):
                 except WorkloadBusy:
                     pass
                 result = store.recent() if options.command == "history" else store.get(options.session_id)
+                if options.command == "show" and result is not None and result["registry"] is not None:
+                    result["verification"] = store.evidence.report(options.session_id, result["registry"]["revision"])
             if result is None:
                 raise ValueError("Session not found.")
+            print(json.dumps(result, indent=2))
+            return 0
+        if options.command == "evidence":
+            with open_store() as store:
+                registry = store.evidence
+                if options.action == "add":
+                    end_line = options.start_line if options.end_line is None else options.end_line
+                    result = {"id": registry.add_file(
+                        options.session_id, options.revision, options.requirement_id,
+                        options.file, options.start_line, end_line,
+                    )}
+                else:
+                    if options.action == "verify":
+                        registry.verify(
+                            options.session_id, options.revision, options.requirement_id,
+                            options.status, options.evidence, options.note,
+                        )
+                    result = registry.report(options.session_id, options.revision)
             print(json.dumps(result, indent=2))
             return 0
         if options.command == "revise":

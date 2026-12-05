@@ -4,22 +4,29 @@ from pathlib import Path
 import sqlite3
 from uuid import uuid4
 
+from .evidence import EvidenceRegistry
 from .providers import ProviderError
 from .requirements import revise_entries
 
 
-DATABASE = Path(__file__).resolve().parents[1] / ".council-local" / "council.sqlite3"
-SCHEMA_VERSION = 2
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+DATABASE = PROJECT_ROOT / ".council-local" / "council.sqlite3"
+SCHEMA_VERSION = 3
+_V1_COLUMNS = {
+    "sessions": ("id", "task", "mode", "local_model", "codex_model", "status", "error", "created_at"),
+    "steps": ("session_id", "stage", "data"),
+}
+_V2_COLUMNS = {
+    **_V1_COLUMNS,
+    "sessions": (*_V1_COLUMNS["sessions"], "requirements_revision"),
+    "requirement_versions": ("session_id", "revision", "entries", "created_at"),
+}
 
 
-def _check_v1_schema(connection):
+def _check_schema(connection, expected):
     tables = {row["name"] for row in connection.execute(
         "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*'"
     )}
-    expected = {
-        "sessions": ("id", "task", "mode", "local_model", "codex_model", "status", "error", "created_at"),
-        "steps": ("session_id", "stage", "data"),
-    }
     if tables != set(expected) or any(
         tuple(row["name"] for row in connection.execute(
             "SELECT name FROM pragma_table_info(?) ORDER BY cid", (table,),
@@ -30,7 +37,7 @@ def _check_v1_schema(connection):
 
 
 @contextmanager
-def open_store(path: Path = DATABASE):
+def open_store(path: Path = DATABASE, *, project_root: Path = PROJECT_ROOT):
     path.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(path)) as connection:
         connection.row_factory = sqlite3.Row
@@ -66,7 +73,7 @@ def open_store(path: Path = DATABASE):
                     """)
                     version = 1
                 if version == 1:
-                    _check_v1_schema(connection)
+                    _check_schema(connection, _V1_COLUMNS)
                     connection.execute("ALTER TABLE sessions ADD COLUMN requirements_revision INTEGER")
                     connection.execute("""
                         CREATE TABLE requirement_versions (
@@ -77,15 +84,45 @@ def open_store(path: Path = DATABASE):
                             PRIMARY KEY (session_id, revision)
                         )
                     """)
-                    connection.execute("PRAGMA user_version=2")
+                    version = 2
+                if version == 2:
+                    _check_schema(connection, _V2_COLUMNS)
+                    connection.execute("""
+                        CREATE TABLE file_evidence (
+                            id INTEGER PRIMARY KEY,
+                            session_id TEXT NOT NULL,
+                            revision INTEGER NOT NULL,
+                            requirement_id TEXT NOT NULL,
+                            path TEXT NOT NULL,
+                            start_line INTEGER NOT NULL,
+                            end_line INTEGER NOT NULL CHECK (start_line >= 1 AND end_line >= start_line),
+                            sha256 TEXT NOT NULL,
+                            FOREIGN KEY (session_id, revision) REFERENCES requirement_versions(session_id, revision)
+                        )
+                    """)
+                    connection.execute("""
+                        CREATE TABLE verification_events (
+                            id INTEGER PRIMARY KEY,
+                            session_id TEXT NOT NULL,
+                            revision INTEGER NOT NULL,
+                            requirement_id TEXT NOT NULL,
+                            status TEXT NOT NULL,
+                            evidence_refs TEXT NOT NULL,
+                            note TEXT NOT NULL,
+                            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                            FOREIGN KEY (session_id, revision) REFERENCES requirement_versions(session_id, revision)
+                        )
+                    """)
+                    connection.execute("PRAGMA user_version=3")
                 elif version != SCHEMA_VERSION:
                     raise ValueError(f"Unsupported AI Council database schema {version}.")
-        yield SessionStore(connection)
+        yield SessionStore(connection, project_root)
 
 
 class SessionStore:
-    def __init__(self, connection: sqlite3.Connection):
+    def __init__(self, connection: sqlite3.Connection, project_root: Path):
         self.connection = connection
+        self.evidence = EvidenceRegistry(connection, project_root)
 
     @contextmanager
     def session(self, task: str, local_model: str, codex_model: str | None, *, hybrid: bool,

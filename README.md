@@ -26,6 +26,18 @@ python -m ai_council run --session-id $reviewed.id --revision $reviewed.registry
 
 `revise` also accepts `--interpretation`, `--priority`, and `--status pending|not_applicable`. Use `--add` in place of `--requirement-id` to record a requirement the model missed. Each edit creates a new revision. Approval applies to the revision passed to `run`, and a later edit flags outputs from an older revision as stale. `show` includes the revision history and affected completed stages. The original task and quotes stay intact. The CLI currently accepts up to 500 UTF-8 bytes per requirement text field. Execution uses the provider's context budget without truncating the registry.
 
+## Record local evidence
+
+Select a project-relative UTF-8 text file and its inclusive line range. Use the reviewed session ID and revision, the requirement ID, and the path and lines you inspected.
+
+```powershell
+$proof = python -m ai_council evidence add $sessionId --revision $revision --requirement-id R001 --file $sourcePath --start-line $startLine --end-line $endLine | ConvertFrom-Json
+python -m ai_council evidence verify $sessionId --revision $revision --requirement-id R001 --status verified --evidence $proof.id --note 'I checked the cited lines against the acceptance criterion.'
+python -m ai_council evidence list $sessionId --revision $revision
+```
+
+The evidence registry stores the path, line range, and SHA-256 of the entire file. It keeps file contents away from prompts and exports. The human verification decision explains why the evidence supports the requirement. `covered` can record coverage before that check. `verified` requires a current reference for the same requirement and revision. If the file changes or becomes unavailable, `list` and `show` report the requirement as `unresolved` and preserve the original decision in history. A new requirements revision has its own evidence and decisions.
+
 ## Run a hybrid council
 
 Sign in to the official Codex CLI with ChatGPT. The hybrid run allows two Codex calls, one independent proposal and one synthesis. `--allow-cloud` authorizes sending the original task, any approved requirement interpretations and acceptance criteria, and local model outputs to Codex for this run. The CLI shows each cloud-bound payload on stderr immediately before sending it. Supply only content authorized for cloud use.
