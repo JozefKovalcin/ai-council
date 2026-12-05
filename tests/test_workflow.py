@@ -1,0 +1,65 @@
+import json
+import unittest
+
+from ai_council.providers import Generation, ProviderError
+from ai_council.workflow import run_council
+
+
+class RecordingProvider:
+    def __init__(self, *responses):
+        self.responses = iter(responses)
+        self.prompts = []
+
+    def generate(self, prompt):
+        self.prompts.append(json.loads(prompt))
+        response = next(self.responses)
+        if isinstance(response, Exception):
+            raise response
+        return Generation(response, "test-model", {"output_tokens": 2})
+
+
+class CouncilTests(unittest.TestCase):
+    def test_hybrid_exchanges_outputs_after_independent_proposals(self):
+        local = RecordingProvider("local proposal", "local finding")
+        cloud = RecordingProvider("cloud proposal", "final prompt")
+        previews = []
+
+        result = run_council("original task", local, cloud, previews.append)
+
+        self.assertEqual(local.prompts[0]["input"], {"task": "original task"})
+        self.assertEqual(cloud.prompts[0]["input"], {"task": "original task"})
+        self.assertEqual(local.prompts[1]["input"]["codex_proposal"], "cloud proposal")
+        self.assertEqual(cloud.prompts[1]["input"]["ollama_review"], "local finding")
+        self.assertEqual(len(previews), 2)
+        self.assertEqual([json.loads(prompt) for prompt in previews], cloud.prompts)
+        self.assertEqual(result["final"], "final prompt")
+        self.assertEqual(
+            [step["provider"] for step in result["steps"]],
+            ["ollama", "codex", "ollama", "codex"],
+        )
+
+    def test_local_only_uses_ollama_for_all_three_stages(self):
+        local = RecordingProvider("proposal", "finding", "final")
+        result = run_council("task", local)
+        self.assertEqual(result["final"], "final")
+        self.assertEqual([step["provider"] for step in result["steps"]], ["ollama"] * 3)
+
+    def test_cloud_requires_preview_before_any_generation(self):
+        local = RecordingProvider("proposal")
+        cloud = RecordingProvider("proposal")
+        with self.assertRaises(ValueError):
+            run_council("task", local, cloud)
+        self.assertEqual(local.prompts, [])
+        self.assertEqual(cloud.prompts, [])
+
+    def test_provider_failure_stops_the_workflow(self):
+        local = RecordingProvider("proposal", ProviderError("test failure"))
+        cloud = RecordingProvider("proposal")
+        with self.assertRaisesRegex(ProviderError, "test failure"):
+            run_council("task", local, cloud, lambda prompt: None)
+        self.assertEqual(len(cloud.prompts), 1)
+
+    def test_rejects_empty_or_oversized_task(self):
+        for task in ("  ", "x" * 3001):
+            with self.subTest(length=len(task)), self.assertRaises(ValueError):
+                run_council(task, RecordingProvider())
