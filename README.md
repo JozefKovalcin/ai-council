@@ -15,6 +15,8 @@ Use a model name returned by `models`. The default run is local. It submits requ
 
 The local reviewer returns up to six structured findings before synthesis. `run --json`, `resume --json`, and `show` include the structured findings and an open-assumptions list for sessions with a structured review. Findings cite the original task or a proposal verbatim and use the registered requirement IDs where applicable. These are review suggestions. File evidence and human verification are recorded separately. If a review contains an invalid citation or identifier, a later `resume` can retry the review while reusing saved proposals.
 
+New sessions ask Ollama to accept, reject, or leave each assigned finding unresolved. The revision stage requests changes for accepted findings and synthesis receives the revised proposal. Reports distinguish the original citations from revised text. In a hybrid run the two Codex calls remain the independent proposal and synthesis. Codex findings that have no author response stay marked unresolved. Existing sessions resume on their original stage order.
+
 ## Review requirements before running
 
 Use `prepare` to extract requirements with Ollama and save a draft with stable IDs. Check the original quotes, interpretations, priorities, and acceptance criteria. For a manually entered draft, pass one or more `--requirement` options.
@@ -79,5 +81,7 @@ The benchmark runs one model and context at a time. Start it with an idle Ollama
 ```powershell
 python -m unittest discover -s tests -v
 ```
+
+See the [master prompt checklist](docs/REQUIREMENTS.md) and [handoff](docs/HANDOFF.md) for what is complete and where to continue.
 
 Read the [project brief](PROJECT_BRIEF.md), [hardware addendum](HARDWARE_ADDENDUM.md), [requirements status](docs/REQUIREMENTS.md), and [development handoff](docs/DEVELOPMENT_STATUS.md).

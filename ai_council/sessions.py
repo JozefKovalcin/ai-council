@@ -7,13 +7,14 @@ from uuid import uuid4
 from .evidence import EvidenceRegistry
 from .findings import findings_report
 from .providers import ProviderError
+from .rebuttal import rebuttal_report
 from .requirements import revise_entries
-from .workflow import CLOUD_STAGES, completed_stages, stage_order
+from .workflow import CLOUD_STAGES, LATEST_WORKFLOW, LEGACY_WORKFLOW, completed_stages, stage_order
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DATABASE = PROJECT_ROOT / ".council-local" / "council.sqlite3"
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 _V1_COLUMNS = {
     "sessions": ("id", "task", "mode", "local_model", "codex_model", "status", "error", "created_at"),
     "steps": ("session_id", "stage", "data"),
@@ -29,6 +30,11 @@ _V3_COLUMNS = {
     "verification_events": (
         "id", "session_id", "revision", "requirement_id", "status", "evidence_refs", "note", "created_at",
     ),
+}
+_V4_COLUMNS = {
+    **_V3_COLUMNS,
+    "cloud_runs": ("session_id", "codex_effort", "max_calls"),
+    "cloud_attempts": ("session_id", "stage", "created_at"),
 }
 
 
@@ -140,7 +146,11 @@ def open_store(path: Path = DATABASE, *, project_root: Path = PROJECT_ROOT):
                             PRIMARY KEY (session_id, stage)
                         )
                     """)
-                    connection.execute("PRAGMA user_version=4")
+                    version = 4
+                if version == 4:
+                    _check_schema(connection, _V4_COLUMNS)
+                    connection.execute("ALTER TABLE sessions ADD COLUMN workflow_version INTEGER NOT NULL DEFAULT 1")
+                    connection.execute("PRAGMA user_version=5")
                 elif version != SCHEMA_VERSION:
                     raise ValueError(f"Unsupported AI Council database schema {version}.")
         yield SessionStore(connection, project_root)
@@ -153,23 +163,26 @@ class SessionStore:
 
     @contextmanager
     def session(self, task: str, local_model: str, codex_model: str | None, *, hybrid: bool,
-                prepared_id: str | None = None, revision: int | None = None, codex_effort: str | None = None):
+                prepared_id: str | None = None, revision: int | None = None, codex_effort: str | None = None,
+                workflow_version: int = LEGACY_WORKFLOW):
+        stage_order(hybrid, workflow_version)
         session_id = prepared_id if prepared_id is not None else uuid4().hex
         mode = "hybrid" if hybrid else "local"
         with self.connection:
             if prepared_id is None:
                 self.connection.execute(
-                    "INSERT INTO sessions(id, task, mode, local_model, codex_model, status) "
-                    "VALUES (?, ?, ?, ?, ?, 'running')",
-                    (session_id, task, mode, local_model, codex_model),
+                    "INSERT INTO sessions(id, task, mode, local_model, codex_model, status, workflow_version) "
+                    "VALUES (?, ?, ?, ?, ?, 'running', ?)",
+                    (session_id, task, mode, local_model, codex_model, workflow_version),
                 )
             else:
                 updated = self.connection.execute("""
                     UPDATE sessions
-                    SET mode=?, local_model=?, codex_model=?, status='running', requirements_revision=?
+                    SET mode=?, local_model=?, codex_model=?, status='running', requirements_revision=?,
+                        workflow_version=?
                     WHERE id=? AND task=? AND status='draft'
                         AND ?=(SELECT max(revision) FROM requirement_versions WHERE session_id=?)
-                """, (mode, local_model, codex_model, revision, session_id, task, revision, session_id))
+                """, (mode, local_model, codex_model, revision, workflow_version, session_id, task, revision, session_id))
                 if updated.rowcount != 1:
                     raise ValueError("The session is not a draft at that revision. Review the current intake.")
             if hybrid:
@@ -196,7 +209,7 @@ class SessionStore:
                 raise ValueError("The session status must be failed, cancelled, or interrupted to resume.")
             if saved["requirements_revision"] != (saved["registry"] or {}).get("revision"):
                 raise ValueError("The requirements revision changed. Start a newly reviewed run.")
-            completed = completed_stages(saved["steps"], hybrid)
+            completed = completed_stages(saved["steps"], hybrid, saved["workflow_version"])
             if hybrid:
                 self._check_cloud_progress(saved["cloud_usage"], completed)
             self.connection.execute("UPDATE sessions SET status='running', error=NULL WHERE id=?", (session_id,))
@@ -232,9 +245,10 @@ class SessionStore:
             saved = self._snapshot(session_id)
             if saved is None or saved["status"] != "running" or saved["mode"] != "hybrid":
                 raise ValueError("Cloud attempts require an active hybrid session.")
-            completed = completed_stages(saved["steps"], hybrid=True)
+            version = saved["workflow_version"]
+            completed = completed_stages(saved["steps"], hybrid=True, workflow_version=version)
             self._check_cloud_progress(saved["cloud_usage"], completed)
-            if stage not in CLOUD_STAGES or stage != stage_order(True)[len(completed)]:
+            if stage not in CLOUD_STAGES or stage != stage_order(True, version)[len(completed)]:
                 raise ValueError("The requested cloud stage is out of order.")
             self.connection.execute(
                 "INSERT INTO cloud_attempts(session_id, stage) VALUES (?,?)", (session_id, stage),
@@ -291,10 +305,17 @@ class SessionStore:
     def _checkpoint(self, session_id: str, step: dict):
         with self.connection:
             state = self.connection.execute(
-                "SELECT mode, status FROM sessions WHERE id=?", (session_id,),
+                "SELECT mode, status, workflow_version FROM sessions WHERE id=?", (session_id,),
             ).fetchone()
             if state is None or state["status"] != "running":
                 raise ValueError("Checkpoints require an active session.")
+            if state["workflow_version"] == LATEST_WORKFLOW:
+                previous = tuple(row["stage"] for row in self.connection.execute(
+                    "SELECT stage FROM steps WHERE session_id=? ORDER BY rowid", (session_id,),
+                ))
+                order = stage_order(state["mode"] == "hybrid", state["workflow_version"])
+                if (*previous, step["stage"]) != order[:len(previous) + 1]:
+                    raise ValueError("The workflow checkpoint is out of order.")
             if step.get("provider") == "codex" or (state["mode"] == "hybrid" and step["stage"] in CLOUD_STAGES):
                 reserved = self.connection.execute(
                     "SELECT 1 FROM cloud_attempts WHERE session_id=? AND stage=?", (session_id, step["stage"]),
@@ -352,10 +373,13 @@ class SessionStore:
         approved = () if revision is None else next(
             (version["entries"] for version in history if version["revision"] == revision), None,
         )
+        report = findings_report(steps, row["task"], approved)
+        if row["workflow_version"] == LATEST_WORKFLOW:
+            report.update(rebuttal_report(steps, row["task"], report.get("findings"), hybrid=row["mode"] == "hybrid"))
         return {
             **dict(row), "steps": steps, "final": final, "registry": registry,
             "cloud_usage": self._cloud_usage(session_id),
             "requirement_history": history,
             "stale_stages": [step["stage"] for step in steps] if stale else [],
-            **findings_report(steps, row["task"], approved),
+            **report,
         }

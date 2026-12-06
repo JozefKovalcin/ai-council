@@ -10,7 +10,7 @@ from .evidence import VERIFICATION_STATUSES
 from .providers import Codex, Ollama, ProviderError, find_codex
 from .requirements import PRIORITIES, REVIEW_STATUSES, extract_requirements, manual_requirements
 from .sessions import open_store
-from .workflow import run_council, validate_task
+from .workflow import LATEST_WORKFLOW, run_council, validate_task
 from .workload import WorkloadBusy, local_workload
 
 
@@ -204,6 +204,7 @@ def main(argv=None):
                         checkpoint=checkpoint, requirements=entries,
                         completed_steps=saved["steps"],
                         before_cloud=partial(store.reserve_cloud, options.session_id) if cloud else None,
+                        workflow_version=saved["workflow_version"],
                     )
                 result["reused_stages"] = [step["stage"] for step in saved["steps"]]
                 _add_run_metadata(store, result, options.session_id, saved["requirements_revision"], entries)
@@ -237,12 +238,14 @@ def main(argv=None):
             with store.session(
                 task, model, options.codex_model, hybrid=cloud is not None,
                 prepared_id=options.session_id, revision=options.revision, codex_effort=options.codex_effort,
+                workflow_version=LATEST_WORKFLOW,
             ) as session:
                 session_id, save = session
                 print(f"Session {session_id}", file=sys.stderr)
                 result = run_council(
                     task, local, cloud, _preview_cloud if cloud else None, checkpoint=save, requirements=entries,
                     before_cloud=partial(store.reserve_cloud, session_id) if cloud else None,
+                    workflow_version=LATEST_WORKFLOW,
                 )
             _add_run_metadata(store, result, session_id, options.revision, entries)
         print(json.dumps(result, indent=2) if options.json else _terminal_text(result["final"]))

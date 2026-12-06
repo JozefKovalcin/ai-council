@@ -197,7 +197,11 @@ class ResumeTests(unittest.TestCase):
             session = self.interrupt(store, hybrid=True)
             before = store.get(session)
         with sqlite3.connect(self.path) as old:
-            old.executescript("DROP TABLE cloud_attempts; DROP TABLE cloud_runs; PRAGMA user_version=3;")
+            old.executescript("""
+                DROP TABLE cloud_attempts; DROP TABLE cloud_runs;
+                ALTER TABLE sessions DROP COLUMN workflow_version;
+                PRAGMA user_version=3;
+            """)
         old.close()
         with open_store(self.path) as store:
             with self.assertRaisesRegex(ValueError, "usage ledger"):

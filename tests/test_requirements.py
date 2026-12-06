@@ -215,5 +215,7 @@ class RequirementStoreTests(unittest.TestCase):
         with open_store(path) as store:
             saved = store.get(session_id)
         self.assertEqual(saved["registry"]["revision"], 2)
-        self.assertEqual(saved["stale_stages"], ["ollama_proposal", "cross_examination", "synthesis"])
+        self.assertEqual(saved["stale_stages"], [
+            "ollama_proposal", "cross_examination", "rebuttal", "revision", "synthesis",
+        ])
         self.assertEqual(exported["stale_stages"], saved["stale_stages"])

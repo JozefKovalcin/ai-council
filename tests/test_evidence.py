@@ -165,6 +165,7 @@ class EvidenceTests(unittest.TestCase):
             conn.executescript("""
                 DROP TABLE cloud_attempts; DROP TABLE cloud_runs;
                 DROP TABLE verification_events; DROP TABLE file_evidence;
+                ALTER TABLE sessions DROP COLUMN workflow_version;
                 PRAGMA user_version=2;
             """)
         conn.close()
