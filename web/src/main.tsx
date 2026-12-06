@@ -1,7 +1,8 @@
 import { StrictMode, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import type { Checkpoint, Coverage, Session, SessionDetail } from './history'
-import { useHistoryRequest, useSelectedSession } from './history'
+import { useHistoryRequest, useHistoryRoute } from './history'
+import { NewSession } from './NewSession'
 import './style.css'
 
 const stages: Record<string, string> = {
@@ -16,6 +17,7 @@ const stages: Record<string, string> = {
 const providers: Record<string, string> = { ollama: 'Ollama', codex: 'Codex', system: 'Workflow' }
 const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' })
 const duration = new Intl.NumberFormat(undefined, { maximumFractionDigits: 3 })
+const isRunning = (item: SessionDetail) => item.status === 'running'
 
 function taskTitle(task: string) {
   const line = task.trim().split(/\r?\n/, 1)[0]
@@ -119,6 +121,10 @@ function SessionView({ item }: { item: SessionDetail }) {
           <details className="task-details"><summary>Original task</summary><p className="plain-text">{item.task}</p></details>
         )}
       </header>
+      {item.status === 'running' && <p className="run-progress" role="status">Session in progress. Saved stages update automatically.</p>}
+      {item.mode === 'local' && item.stale_stages.length === 0 && ['failed', 'interrupted', 'cancelled'].includes(item.status) && (
+        <p className="coverage-note stale">To continue from saved stages, run <code>python -m ai_council resume {item.id}</code> from PowerShell.</p>
+      )}
       {item.stale_stages.length > 0 && <p className="coverage-note stale">Requirements changed after this run. Saved results reflect the earlier revision.</p>}
       {prompt && <Prompt text={prompt} complete={item.final !== null} />}
       {item.final_verification && <CoverageReport report={item.final_verification} />}
@@ -139,8 +145,11 @@ function App() {
   const [theme, setTheme] = useState<'light' | 'dark' | 'system'>('system')
   const history = useHistoryRequest<Session[]>('/api/sessions', reload)
   const sessions = history && 'data' in history ? history.data : []
-  const id = useSelectedSession() ?? sessions[0]?.id
-  const detail = useHistoryRequest<SessionDetail>(id ? `/api/sessions/${id}` : null, reload)
+  const route = useHistoryRoute()
+  const creating = route === 'new'
+  const id = creating ? undefined : (route ?? sessions[0]?.id)
+  const detail = useHistoryRequest<SessionDetail>(id ? `/api/sessions/${id}` : null, reload, isRunning)
+  const active = detail && 'data' in detail ? detail.data : undefined
   const filter = query.trim().toLocaleLowerCase()
   const matching = sessions.filter((row) => row.task.toLocaleLowerCase().includes(filter))
 
@@ -148,18 +157,27 @@ function App() {
     document.getElementById('session-detail')?.focus()
   }
 
+  function showStarted(session: string) {
+    window.location.hash = `session/${session}`
+    setQuery('')
+    setReload((count) => count + 1)
+  }
+
   return (
     <div className="app-shell" data-theme={theme}>
       <header className="topbar">
         <div className="brand"><span className="brand-mark" aria-hidden="true" />AI Council</div>
-        <label className="theme-label">Theme
+        <div className="top-actions">
+          <a className="button new-link" href="#new" aria-current={creating ? 'location' : undefined} onClick={focusDetail}>New session</a>
+          <label className="theme-label">Theme
           <select value={theme} onChange={(event) => {
             const value = event.currentTarget.value
             if (value === 'light' || value === 'dark' || value === 'system') setTheme(value)
           }}>
             <option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option>
           </select>
-        </label>
+          </label>
+        </div>
       </header>
       <div className="workspace">
         <aside className="history" aria-labelledby="history-title">
@@ -179,7 +197,7 @@ function App() {
                   <li key={row.id}>
                     <a className="session-link" href={`#session/${row.id}`} aria-current={row.id === id ? 'location' : undefined} onClick={focusDetail}>
                       <strong>{taskTitle(row.task)}</strong>
-                      <span className="session-meta"><span>{row.mode === 'hybrid' ? 'Hybrid' : 'Local'}</span><Status value={row.status} /></span>
+                      <span className="session-meta"><span>{row.mode === 'hybrid' ? 'Hybrid' : 'Local'}</span><Status value={active?.id === row.id ? active.status : row.status} /></span>
                       <span className="saved-at">{sessionDate(row.created_at)}</span>
                     </a>
                   </li>
@@ -190,14 +208,14 @@ function App() {
           )}
         </aside>
         <main className="detail" id="session-detail" tabIndex={-1} aria-label="Session detail">
+          {creating && <NewSession onStarted={showStarted} />}
           {id && !detail && <p className="message" role="status">Loading session…</p>}
           {detail && 'error' in detail && <p className="message" role="alert">{detail.error}</p>}
           {detail && 'data' in detail && <SessionView key={detail.data.id} item={detail.data} />}
-          {!id && history && 'data' in history && (
+          {!creating && !id && history && 'data' in history && (
             <div className="empty">
               <h2>No saved sessions yet</h2>
-              <p>Run a council from PowerShell, then refresh to open its saved results.</p>
-              <code>python -m ai_council run --model 'gemma4:12b' 'Describe your task'</code>
+              <p>Start a new session to see its results here.</p>
             </div>
           )}
         </main>

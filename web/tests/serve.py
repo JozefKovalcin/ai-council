@@ -1,6 +1,7 @@
 """Serve a disposable session database to the browser tests."""
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import sleep
 
 import uvicorn
 
@@ -20,6 +21,23 @@ class FixtureModel:
         if isinstance(output, Exception):
             raise output
         return Generation(output, "browser-test-model", {})
+
+
+def fixture_ollama(model="", *, timeout=120, context=8192):
+    class LocalFixture(FixtureModel):
+        def models(self):
+            return [{"name": "browser-test-model"}]
+
+        def generate(self, prompt, *, format_schema=None):
+            if format_schema is None:
+                sleep(0.7)
+            return super().generate(prompt, format_schema=format_schema)
+
+    return LocalFixture(
+        "Local proposal saved.", '{"findings":[]}', "Validate CSV with the local parser.",
+        '{"assessments":[{"target_id":"task","status":"covered","reason":"Uses a local parser.",'
+        '"quote":"Validate CSV with the local parser."}]}',
+    )
 
 
 def seed(database: Path):
@@ -65,7 +83,7 @@ def main():
     with TemporaryDirectory(prefix="browser-fixture-", dir=local) as temporary:
         database = Path(temporary) / "fixture.sqlite3"
         seed(database)
-        uvicorn.run(create_app(database), host="127.0.0.1", port=8766, access_log=False)
+        uvicorn.run(create_app(database, ollama=fixture_ollama), host="127.0.0.1", port=8766, access_log=False)
 
 
 if __name__ == "__main__":

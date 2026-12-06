@@ -14,7 +14,9 @@ npm --prefix web run build
 .\.venv\Scripts\python.exe -m ai_council.web
 ```
 
-Open [AI Council on localhost](http://127.0.0.1:8765/). The page lists up to 50 recent sessions and lets you search their tasks, open saved stages, inspect final coverage, and copy the prompt. The viewer reads the same SQLite database as the CLI. Run or resume sessions from PowerShell and select **Refresh** to pick up saved changes. The history viewer expects the current SQLite schema. Use the existing CLI to open and migrate an older AI Council database. Stop the local web server with Ctrl+C.
+Open [AI Council on localhost](http://127.0.0.1:8765/). With Ollama running, select **New session**, enter the task, choose an installed model and context, then select **Start local council**. The browser opens the saved session and updates completed stages automatically. This form runs locally and uses the same workload lock and SQLite database as the CLI.
+
+The page lists up to 50 recent sessions. Search their tasks, open saved stages, inspect final coverage, and copy the prompt. Select **Refresh** to find runs started from PowerShell. Use the CLI to resume interrupted or failed sessions and to migrate older databases before opening their history. Ctrl+C stops the web server after the in-flight provider call finishes or times out. Saved checkpoints remain available for CLI resumption.
 
 ## Run the council
 

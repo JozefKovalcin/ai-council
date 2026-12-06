@@ -80,6 +80,9 @@ class FindingsTests(unittest.TestCase):
                     result = run_council(TASK, provider, checkpoint=save, requirements=self.requirements)
                 saved = store.get(session)
         self.assertIsNotNone(provider.calls[1][1])
+        instructions = provider.calls[1][0]["instructions"]
+        self.assertIn("one contiguous phrase", instructions)
+        self.assertIn("omit the finding", instructions)
         self.assertEqual([item["id"] for item in result["findings"]], ["F001", "F002"])
         self.assertEqual([item["id"] for item in result["unresolved_assumptions"]], ["F002"])
         self.assertEqual(saved["findings"], result["findings"])

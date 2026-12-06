@@ -78,6 +78,9 @@
 .brand-mark { width: .3rem; height: 1.15rem; background: #e7e4ff; border-radius: 2px; box-shadow: .36rem .2rem #aaa4ff, .72rem -.12rem #d3ceff; margin-right: .77rem; }
 .theme-label { display: flex; align-items: center; gap: .6rem; font-size: .85rem; }
 .theme-label select { min-height: 2.4rem; border: 1px solid #7785a6; border-radius: .35rem; background: #222f4b; padding: 0 .45rem; color: #f5f6ff; color-scheme: dark; }
+.top-actions { display: flex; gap: .75rem; align-items: center; flex-wrap: wrap; justify-content: flex-end; }
+.topbar .new-link { display: inline-flex; align-items: center; color: #232055; background: #e9e7ff; border-color: #bdb8f7; }
+.topbar .new-link:hover { background: white; }
 
 .workspace { display: grid; grid-template-columns: minmax(17rem, 23rem) minmax(0, 1fr); min-height: calc(100dvh - 64px); }
 .history { background: var(--rail); border-right: 1px solid var(--line); padding: 1.6rem clamp(1rem, 2.6vw, 2rem); }
@@ -137,11 +140,24 @@ summary { cursor: pointer; padding: .5rem 0; }
 .prompt-sheet .message { margin-inline: 1rem; }
 .empty { max-width: 40rem; }
 .empty p { margin-top: .8rem; color: var(--muted); }
-.empty code { display: block; background: var(--paper); padding: .75rem; margin-top: .65rem; border-radius: .3rem; border: 1px solid var(--line); font-size: .87rem; }
+.run-progress { border-left: 3px solid var(--accent); background: var(--accent-soft); padding: .6rem .85rem; margin-bottom: .85rem; font-size: .88rem; }
+.new-session { max-width: 46rem; }
+.run-form { padding: clamp(1rem, 3vw, 1.5rem); }
+.run-form fieldset { display: grid; min-width: 0; gap: .7rem; }
+.run-form label { display: grid; gap: .35rem; font-weight: 650; }
+.run-form textarea, .run-form select { background: var(--page); border: 1px solid var(--control-line); border-radius: .35rem; padding: .5rem .65rem; min-width: 0; width: 100%; }
+.run-form textarea { resize: vertical; }
+.form-note, .form-message { font-size: .85rem; color: var(--muted); }
+.form-fields { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); gap: .8rem; }
+.form-message { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem; }
+.run-form .button[type="submit"] { justify-self: start; margin-top: .2rem; }
+.button:disabled, .run-form select:disabled { opacity: .67; cursor: default; }
+.form-note:has(+ .form-fields) { margin-top: -.3rem; }
 
 @media (max-width: 720px) {
   .workspace { grid-template-columns: minmax(0, 1fr); }
   .history { border-right: 0; border-bottom: 1px solid var(--line); }
   .history nav { max-height: 17rem; overflow-y: auto; padding: .25rem; }
   .detail { scroll-margin-top: .5rem; min-height: 40vh; }
+  .form-fields { grid-template-columns: minmax(0, 1fr); }
 }

@@ -128,7 +128,10 @@ def run_council(task, local, cloud=None, preview_cloud=None, *, checkpoint=None,
         "Review the draft proposals against the task. Identify requirement gaps, contradictions, assumptions, "
         "unsupported claims, technical risks such as errors or security issues, and tradeoffs. Return up to six "
         "findings as JSON, with critical ones first. Give a short summary and concrete recommendation for each. "
-        "Copy a short exact quotation from the named source field. For a missing item, quote the task constraint. "
+        "For quote, copy one contiguous phrase of up to eight words from the selected source field. "
+        "Preserve its spelling, case, and punctuation. Avoid line breaks, ellipses, or paraphrasing. "
+        "For a requirement gap, quote the explicit task constraint. If you cannot cite exact text, omit the finding. "
+        "An empty list is valid. "
         "Use only requirement IDs supplied in the registry, or an empty array when none apply.",
         proposals,
         schema=REVIEW_SCHEMA,
@@ -149,8 +152,9 @@ def run_council(task, local, cloud=None, preview_cloud=None, *, checkpoint=None,
             "As the author of the Ollama proposal, respond once to each supplied finding. "
             "Use accept when the finding is correct and warrants changing your draft. "
             "Use reject when you disagree with the finding. Use unresolved when you cannot decide. "
-            "Give a short reason. If citing the task or the original proposal, copy a short exact "
-            "quote from that field. Use source none and an empty quote when no textual support is available.",
+            "Give a short reason for every decision. Citations are optional. If a citation supports a decision, "
+            "copy one contiguous phrase of up to eight words from the selected task or proposal field. "
+            "Preserve its spelling, case, and punctuation. Otherwise use source none and an empty quote.",
             {**intake, "ollama_proposal": original, "findings": local_findings},
             schema=REBUTTAL_SCHEMA,
             validate=lambda text: {"rebuttals": parse_rebuttal(text, report["findings"], task, original, hybrid=hybrid)},

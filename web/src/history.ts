@@ -42,12 +42,13 @@ export type SessionDetail = Session & {
 
 type LoadResult<T> = { data: T } | { error: string }
 
-export function useHistoryRequest<T>(url: string | null, revision: number) {
+export function useHistoryRequest<T>(url: string | null, revision: number, follow?: (data: T) => boolean) {
   const [response, setResponse] = useState<{ url: string; revision: number; result: LoadResult<T> }>()
 
   useEffect(() => {
     if (!url) return
     const request = new AbortController()
+    let timer: number | undefined
     async function load(path: string) {
       try {
         const reply = await fetch(path, { signal: request.signal })
@@ -55,7 +56,9 @@ export function useHistoryRequest<T>(url: string | null, revision: number) {
           throw new Error(reply.status === 404 ? 'Session not found.' : 'Session data is unavailable.')
         }
         const data: T = await reply.json()
-        if (!request.signal.aborted) setResponse({ url: path, revision, result: { data } })
+        if (request.signal.aborted) return
+        setResponse({ url: path, revision, result: { data } })
+        if (follow?.(data)) timer = window.setTimeout(() => void load(path), 1000)
       } catch (error) {
         if (!request.signal.aborted) {
           const message = error instanceof Error ? error.message : 'Session data is unavailable.'
@@ -64,22 +67,26 @@ export function useHistoryRequest<T>(url: string | null, revision: number) {
       }
     }
     void load(url)
-    return () => request.abort()
-  }, [url, revision])
+    return () => {
+      request.abort()
+      window.clearTimeout(timer)
+    }
+  }, [url, revision, follow])
 
   if (response?.url === url && response.revision === revision) return response.result
 }
 
-function sessionFromHash() {
+function routeFromHash() {
+  if (window.location.hash === '#new') return 'new'
   return /^#session\/([a-f0-9]{32})$/.exec(window.location.hash)?.[1]
 }
 
-export function useSelectedSession() {
-  const [session, select] = useState(sessionFromHash)
+export function useHistoryRoute() {
+  const [route, select] = useState(routeFromHash)
   useEffect(() => {
-    const sync = () => select(sessionFromHash())
+    const sync = () => select(routeFromHash())
     window.addEventListener('hashchange', sync)
     return () => window.removeEventListener('hashchange', sync)
   }, [])
-  return session
+  return route
 }

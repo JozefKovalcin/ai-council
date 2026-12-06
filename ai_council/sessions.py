@@ -43,6 +43,10 @@ _V4_COLUMNS = {
 _V5_COLUMNS = {**_V4_COLUMNS, "sessions": (*_V4_COLUMNS["sessions"], "workflow_version")}
 
 
+class SessionCancelled(Exception):
+    """Stop the active session at a safe boundary."""
+
+
 def _check_schema(connection, expected):
     tables = {row["name"] for row in connection.execute(
         "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*'"
@@ -158,6 +162,7 @@ def open_store(path: Path = DATABASE, *, project_root: Path = PROJECT_ROOT):
                     connection.execute("PRAGMA user_version=5")
                 elif version != SCHEMA_VERSION:
                     raise ValueError(f"Unsupported AI Council database schema {version}.")
+        _check_schema(connection, _V5_COLUMNS)
         yield SessionStore(connection, project_root)
 
 
@@ -282,7 +287,7 @@ class SessionStore:
             yield lambda step: self._checkpoint(session_id, step)
         except BaseException as error:
             with suppress(sqlite3.Error):
-                if isinstance(error, KeyboardInterrupt):
+                if isinstance(error, (KeyboardInterrupt, SessionCancelled)):
                     self._set_terminal_state(session_id, "cancelled", None)
                 else:
                     detail = str(error) if isinstance(error, ProviderError) else "Council execution failed."

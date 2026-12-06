@@ -13,9 +13,10 @@ class WorkloadBusy(ProviderError):
 
 
 @contextmanager
-def local_workload():
-    LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with LOCK_PATH.open("a+b") as lock:
+def local_workload(lock_path=None):
+    path = LOCK_PATH if lock_path is None else lock_path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as lock:
         lock.seek(0)
         try:
             if os.name == "nt":

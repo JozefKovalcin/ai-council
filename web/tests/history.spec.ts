@@ -41,3 +41,57 @@ test('fits a narrow viewport and offers dark mode', async ({ page }) => {
   await expect(page.locator('.app-shell')).toHaveCSS('color-scheme', 'dark')
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390)
 })
+
+test('starts a local session and opens its saved result', async ({ page }) => {
+  await page.goto('/#new')
+  const task = page.getByLabel('Task', { exact: true })
+  const start = page.getByRole('button', { name: 'Start local council' })
+  await expect(page.getByLabel('Ollama model')).toHaveValue('browser-test-model')
+  await task.fill('a'.repeat(3001))
+  await expect(start).toBeDisabled()
+  await expect(task).toHaveValue('a'.repeat(3001))
+  await task.fill('Create a CSV validator from the browser.')
+  await page.getByLabel('Context').selectOption('16384')
+  const accepted = page.waitForResponse((response) =>
+    response.request().method() === 'POST' && response.url().endsWith('/api/sessions'))
+  await start.click()
+  expect((await accepted).status()).toBe(202)
+  await expect(page).toHaveURL(/#session\/[a-f0-9]{32}$/)
+  await expect(page.getByText('Session in progress. Saved stages update automatically.')).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Final prompt' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Final coverage' })).toBeVisible()
+  await page.reload()
+  await expect(page.getByRole('heading', { name: 'Create a CSV validator from the browser.' })).toBeVisible()
+  await expect(page.getByText('Validate CSV with the local parser.', { exact: true }).first()).toBeVisible()
+})
+
+test('a late start response preserves the session opened in the meantime', async ({ page }) => {
+  let releaseResponse!: () => void
+  const pendingResponse = new Promise<void>((resolve) => { releaseResponse = resolve })
+  await page.route('**/api/sessions', async (route) => {
+    if (route.request().method() !== 'POST') return route.continue()
+    const response = await route.fetch()
+    await pendingResponse
+    await route.fulfill({ response })
+  })
+  await page.goto('/#new')
+  await expect(page.getByLabel('Ollama model')).toHaveValue('browser-test-model')
+  await page.getByLabel('Task', { exact: true }).fill('Create a session while reading another.')
+  const request = page.waitForRequest((request) => request.method() === 'POST')
+  const response = page.waitForResponse((response) => response.request().method() === 'POST')
+  await page.getByRole('button', { name: 'Start local council' }).click()
+  await request
+  try {
+    await page.getByRole('link', { name: /Recover an older workflow/ }).click()
+    await expect(page.getByRole('heading', { name: 'Recover an older workflow.' })).toBeVisible()
+  } finally {
+    releaseResponse()
+  }
+  const accepted = await response
+  expect(accepted.status()).toBe(202)
+  await expect.poll(async () => {
+    const result = await page.request.get(accepted.headers()['location'])
+    return (await result.json()).status
+  }).toBe('complete')
+  await expect(page.getByRole('heading', { name: 'Recover an older workflow.' })).toBeVisible()
+})
