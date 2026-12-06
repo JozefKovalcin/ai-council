@@ -15,6 +15,10 @@ from ai_council.workflow import run_council
 
 
 TASK = "Export a CSV. Never change the input."
+UNCOVERED_FINAL = json.dumps({"assessments": [
+    {"target_id": target, "status": "unresolved", "reason": "The fixture contains no coverage.", "quote": ""}
+    for target in ("task", "R001")
+]})
 
 
 class FixtureModel:
@@ -156,7 +160,9 @@ class RequirementStoreTests(unittest.TestCase):
 
         with (
             patch("ai_council.__main__.open_store", db),
-            patch("ai_council.__main__.Ollama", return_value=FixtureModel("proposal", '{"findings":[]}', "final")) as factory,
+            patch("ai_council.__main__.Ollama", return_value=FixtureModel(
+                "proposal", '{"findings":[]}', "final", UNCOVERED_FINAL,
+            )) as factory,
         ):
             status, draft = command("prepare", "--model", "fixture", "--requirement", "Export CSV.", TASK)
             self.assertEqual(status, 0)
@@ -198,7 +204,7 @@ class RequirementStoreTests(unittest.TestCase):
             with open_store(path) as store:
                 yield store
 
-        local = ConcurrentEditModel("proposal", '{"findings":[]}', "final")
+        local = ConcurrentEditModel("proposal", '{"findings":[]}', "final", UNCOVERED_FINAL)
         with (
             patch("ai_council.__main__.open_store", db),
             patch("ai_council.__main__.Ollama", return_value=local),
@@ -210,12 +216,15 @@ class RequirementStoreTests(unittest.TestCase):
         self.assertEqual(exported["requirements_revision"], 1)
         self.assertEqual(exported["latest_requirements_revision"], 2)
         self.assertIn("Requirements are now at revision 2", notice.getvalue())
-        for prompt, _ in local.prompts:
+        for prompt, _ in local.prompts[:-1]:
             self.assertEqual(prompt["input"]["requirements"][0]["interpretation"], "Export a CSV.")
+        self.assertEqual(local.prompts[-1][0]["input"]["targets"][1]["interpretation"], "Export a CSV.")
+        self.assertEqual(exported["final_verification"]["status"], "unresolved")
+        self.assertIn("Open verification targets: task, R001", notice.getvalue())
         with open_store(path) as store:
             saved = store.get(session_id)
         self.assertEqual(saved["registry"]["revision"], 2)
         self.assertEqual(saved["stale_stages"], [
-            "ollama_proposal", "cross_examination", "rebuttal", "revision", "synthesis",
+            "ollama_proposal", "cross_examination", "rebuttal", "revision", "synthesis", "final_verification",
         ])
         self.assertEqual(exported["stale_stages"], saved["stale_stages"])

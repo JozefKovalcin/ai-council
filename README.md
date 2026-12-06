@@ -11,11 +11,13 @@ python -m ai_council models
 python -m ai_council run --model 'gemma4:12b' 'Design a deterministic CSV validator for inventory imports.'
 ```
 
-Use a model name returned by `models`. The default run is local. It submits requests sequentially and uses one selected model at an 8,192-token context. To save the transcript and measured metrics, pass `--json` and redirect stdout. Pass `-` as the task to read up to 3,000 UTF-8 bytes from stdin.
+Use a model name returned by `models`. The default run is local. It submits requests sequentially and uses one selected model at an 8,192-token context. On a model and hardware that support it, pass `--context 16384` to `run` or `resume` for larger prompts. The chosen context applies to the current command. If the prompt still exceeds its budget, the command stops and preserves any completed stages. To save the transcript and measured metrics, pass `--json` and redirect stdout. Pass `-` as the task to read up to 3,000 UTF-8 bytes from stdin.
 
 The local reviewer returns up to six structured findings before synthesis. `run --json`, `resume --json`, and `show` include the structured findings and an open-assumptions list for sessions with a structured review. Findings cite the original task or a proposal verbatim and use the registered requirement IDs where applicable. These are review suggestions. File evidence and human verification are recorded separately. If a review contains an invalid citation or identifier, a later `resume` can retry the review while reusing saved proposals.
 
 New sessions ask Ollama to accept, reject, or leave each assigned finding unresolved. The revision stage requests changes for accepted findings and synthesis receives the revised proposal. Reports distinguish the original citations from revised text. In a hybrid run the two Codex calls remain the independent proposal and synthesis. Codex findings that have no author response stay marked unresolved. Existing sessions resume on their original stage order.
+
+After saving synthesis, new sessions ask Ollama to assess the original task, every applicable approved requirement, and every critical finding. The `final_verification` report in `run --json`, `resume --json`, and `show` includes the assessment, supporting quotations, and open targets. A completed session can have open coverage gaps. Human verification remains a separate evidence decision. Plain-text commands keep the copyable prompt on stdout and report coverage on stderr.
 
 ## Review requirements before running
 
@@ -65,7 +67,7 @@ python -m ai_council resume <session-id> --json
 
 Use `resume` for a failed, cancelled, or interrupted session. It reuses completed stages, the saved Ollama model, and the approved requirements revision. JSON lists reused stages. An edited requirements revision requires a new reviewed run.
 
-For a hybrid session, add `--allow-cloud` again. The app preserves any explicit Codex model and reasoning effort and previews the remaining payloads. The session tracks up to two Codex dispatch attempts in SQLite. An attempt that has no saved checkpoint has an uncertain outcome. Start a newly authorized run in that case, or if the session predates cloud attempt tracking. `show` includes the recorded attempts and remaining budget.
+For a hybrid session with a pending Codex stage, add `--allow-cloud` again. The app preserves any explicit Codex model and reasoning effort and previews the remaining payloads. A workflow version 3 session with synthesis already saved can finish verification locally with plain `resume`. The session tracks up to two Codex dispatch attempts in SQLite. An attempt that has no saved checkpoint has an uncertain outcome. Start a newly authorized run in that case, or if the session predates cloud attempt tracking. `show` includes the recorded attempts and remaining budget.
 
 ## Benchmark local models
 

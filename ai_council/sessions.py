@@ -5,11 +5,15 @@ import sqlite3
 from uuid import uuid4
 
 from .evidence import EvidenceRegistry
+from .final_verification import verification_report
 from .findings import findings_report
 from .providers import ProviderError
 from .rebuttal import rebuttal_report
 from .requirements import revise_entries
-from .workflow import CLOUD_STAGES, LATEST_WORKFLOW, LEGACY_WORKFLOW, completed_stages, stage_order
+from .workflow import (
+    CLOUD_STAGES, LATEST_WORKFLOW, LEGACY_WORKFLOW, REBUTTAL_WORKFLOW,
+    completed_stages, pending_cloud_stages, stage_order,
+)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -201,8 +205,6 @@ class SessionStore:
             if saved is None:
                 raise ValueError("Session not found.")
             hybrid = saved["mode"] == "hybrid"
-            if hybrid and not allow_cloud:
-                raise ValueError("Hybrid resumption requires fresh --allow-cloud authorization.")
             if not hybrid and saved["mode"] != "local":
                 raise ValueError("Unknown council session mode.")
             if saved["status"] not in ("failed", "cancelled", "interrupted"):
@@ -210,8 +212,12 @@ class SessionStore:
             if saved["requirements_revision"] != (saved["registry"] or {}).get("revision"):
                 raise ValueError("The requirements revision changed. Start a newly reviewed run.")
             completed = completed_stages(saved["steps"], hybrid, saved["workflow_version"])
+            pending = pending_cloud_stages(hybrid, completed)
+            if pending and not allow_cloud:
+                raise ValueError("Pending hybrid stages require fresh --allow-cloud authorization.")
             if hybrid:
                 self._check_cloud_progress(saved["cloud_usage"], completed)
+            saved["pending_cloud_stages"] = pending
             self.connection.execute("UPDATE sessions SET status='running', error=NULL WHERE id=?", (session_id,))
         with self._active_session(session_id) as checkpoint:
             yield saved, checkpoint
@@ -309,11 +315,11 @@ class SessionStore:
             ).fetchone()
             if state is None or state["status"] != "running":
                 raise ValueError("Checkpoints require an active session.")
-            if state["workflow_version"] == LATEST_WORKFLOW:
+            order = stage_order(state["mode"] == "hybrid", state["workflow_version"])
+            if state["workflow_version"] >= REBUTTAL_WORKFLOW:
                 previous = tuple(row["stage"] for row in self.connection.execute(
                     "SELECT stage FROM steps WHERE session_id=? ORDER BY rowid", (session_id,),
                 ))
-                order = stage_order(state["mode"] == "hybrid", state["workflow_version"])
                 if (*previous, step["stage"]) != order[:len(previous) + 1]:
                     raise ValueError("The workflow checkpoint is out of order.")
             if step.get("provider") == "codex" or (state["mode"] == "hybrid" and step["stage"] in CLOUD_STAGES):
@@ -326,7 +332,9 @@ class SessionStore:
                 "INSERT INTO steps(session_id, stage, data) VALUES (?, ?, ?)",
                 (session_id, step["stage"], json.dumps(step)),
             )
-            if step["stage"] == "synthesis":
+            if step["stage"] == order[-1]:
+                if state["workflow_version"] == LATEST_WORKFLOW:
+                    self._snapshot(session_id)
                 self.connection.execute(
                     "UPDATE sessions SET status='complete' WHERE id=? AND status='running'", (session_id,)
                 )
@@ -366,7 +374,14 @@ class SessionStore:
                 "WHERE session_id=? ORDER BY revision", (session_id,),
             )
         ]
-        final = steps[-1]["text"] if row["status"] == "complete" else None
+        final = None
+        if row["status"] == "complete":
+            if row["workflow_version"] == LATEST_WORKFLOW:
+                completed_stages(steps, row["mode"] == "hybrid", row["workflow_version"], complete=True)
+            synthesis = next((step for step in steps if step["stage"] == "synthesis"), None)
+            if synthesis is None:
+                raise ValueError("The completed session has no synthesis checkpoint.")
+            final = synthesis["text"]
         registry = history[-1] if history else None
         revision = row["requirements_revision"]
         stale = revision is not None and revision != (registry or {}).get("revision")
@@ -374,8 +389,12 @@ class SessionStore:
             (version["entries"] for version in history if version["revision"] == revision), None,
         )
         report = findings_report(steps, row["task"], approved)
-        if row["workflow_version"] == LATEST_WORKFLOW:
+        if row["workflow_version"] >= REBUTTAL_WORKFLOW:
             report.update(rebuttal_report(steps, row["task"], report.get("findings"), hybrid=row["mode"] == "hybrid"))
+        if row["workflow_version"] == LATEST_WORKFLOW:
+            report.update(verification_report(steps, approved, report.get("findings")))
+            if final is not None and "final_verification" not in report:
+                raise ValueError("The completed session has no final verification checkpoint.")
         return {
             **dict(row), "steps": steps, "final": final, "registry": registry,
             "cloud_usage": self._cloud_usage(session_id),

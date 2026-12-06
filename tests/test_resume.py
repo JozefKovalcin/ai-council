@@ -88,7 +88,7 @@ class ResumeTests(unittest.TestCase):
             hybrid = self.interrupt(store, hybrid=True)
             stale = self.interrupt(store, prepared=True)
             store.revise_requirements(stale, 1, requirement_id="R001", interpretation="Different scope.")
-            for session_id, reason in ((hybrid, "Hybrid"), (stale, "revision")):
+            for session_id, reason in ((hybrid, "allow-cloud"), (stale, "revision")):
                 with self.subTest(session_id=session_id), self.assertRaisesRegex(ValueError, reason):
                     with store.resume(session_id):
                         self.fail("An ineligible session was resumed.")

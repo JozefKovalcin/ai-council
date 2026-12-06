@@ -34,6 +34,11 @@ def _read_task(value):
 
 def _add_run_metadata(store, result, session_id, revision, entries):
     result["session_id"] = session_id
+    coverage = result.get("final_verification")
+    if coverage is not None:
+        print(f"Final coverage: {coverage['status']}", file=sys.stderr)
+        if coverage["unresolved_targets"]:
+            print(f"Open verification targets: {', '.join(coverage['unresolved_targets'])}", file=sys.stderr)
     if entries is None and result["mode"] != "hybrid":
         return
     saved = store.get(session_id)
@@ -118,6 +123,9 @@ def main(argv=None):
     resume.add_argument("--codex-exe", help="Path to the native Codex executable, if it is not found automatically.")
     resume.add_argument("--timeout", type=int, default=120, help="Provider timeout in seconds (default: 120).")
     resume.add_argument("--json", action="store_true", help="Print all stages and identify reused stages.")
+    for execution in (run, resume):
+        execution.add_argument("--context", type=int, choices=(8192, 16384), default=8192,
+                               help="Ollama context size. Select 16384 for a compatible model and hardware.")
     options = parser.parse_args(argv)
     try:
         if options.command == "models":
@@ -192,9 +200,9 @@ def main(argv=None):
                 store.mark_interrupted()
                 with store.resume(options.session_id, allow_cloud=options.allow_cloud) as (saved, checkpoint):
                     entries = saved["registry"]["entries"] if saved["registry"] is not None else None
-                    model = Ollama(saved["local_model"], options.timeout)
+                    model = Ollama(saved["local_model"], options.timeout, context=options.context)
                     cloud = None
-                    if saved["mode"] == "hybrid":
+                    if saved["pending_cloud_stages"]:
                         cloud = Codex(
                             find_codex(options.codex_exe), saved["codex_model"], options.timeout,
                             saved["cloud_usage"]["codex_effort"],
@@ -205,6 +213,7 @@ def main(argv=None):
                         completed_steps=saved["steps"],
                         before_cloud=partial(store.reserve_cloud, options.session_id) if cloud else None,
                         workflow_version=saved["workflow_version"],
+                        hybrid=saved["mode"] == "hybrid",
                     )
                 result["reused_stages"] = [step["stage"] for step in saved["steps"]]
                 _add_run_metadata(store, result, options.session_id, saved["requirements_revision"], entries)
@@ -234,7 +243,7 @@ def main(argv=None):
                 task = saved["task"]
                 model = options.model or saved["local_model"]
                 entries = saved["registry"]["entries"]
-            local = Ollama(model, options.timeout)
+            local = Ollama(model, options.timeout, context=options.context)
             with store.session(
                 task, model, options.codex_model, hybrid=cloud is not None,
                 prepared_id=options.session_id, revision=options.revision, codex_effort=options.codex_effort,

@@ -142,7 +142,7 @@ class Ollama:
     def generate(self, prompt: str, *, format_schema: dict | None = None, on_text=None) -> Generation:
         # shortcut: conservative byte budget until model-specific token counting is available
         if len(prompt.encode("utf-8")) > self.context - 2700:
-            raise ProviderError("Ollama prompt exceeds the conservative context budget. Shorten the inputs.")
+            raise ProviderError("Ollama prompt exceeds the context budget. Select a larger context or shorten the inputs.")
         model = next((model for model in self.models() if model["name"] == self.model), None)
         if model is None:
             raise ProviderError("Select an installed local model from 'python -m ai_council models'.")
