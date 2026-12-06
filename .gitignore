@@ -1,7 +1,37 @@
+# Byte-compiled / caches / virtual environments
 __pycache__/
+*.py[cod]
 .venv/
+.pytest_cache/
+*.egg-info/
+build/
+
+# Workspace & test runtime storage
 .council-local/
+/tmp*/
+*.sqlite3
+*.sqlite3-journal
+*.sqlite3-wal
+*.lock
+
+# Web frontend build & test artifacts
 /web/node_modules/
 /web/dist/
 /web/playwright-report/
 /web/test-results/
+
+# Environment & OS files
+.env
+.env.*
+!.env.example
+Thumbs.db
+.DS_Store
+
+# Local planning & agent notes
+/AGENTS.md
+/PROJECT_BRIEF.md
+/HARDWARE_ADDENDUM.md
+/docs/HANDOFF.md
+/docs/REQUIREMENTS.md
+/docs/DEVELOPMENT_STATUS.md
+/docs/IMPLEMENTATION_PLAN.md

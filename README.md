@@ -1,10 +1,51 @@
 # AI Council
 
-AI Council is a Windows-first workspace for generating implementation prompts through independent proposals, cross-examination, and synthesis. Run the council from PowerShell and review saved results in the local web interface.
+[![CI](https://github.com/JozefKovalcin/ai-council/actions/workflows/ci.yml/badge.svg)](https://github.com/JozefKovalcin/ai-council/actions/workflows/ci.yml)
+![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-3776AB?logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-127.0.0.1-009688?logo=fastapi&logoColor=white)
+![React 19](https://img.shields.io/badge/React_19-TypeScript-61DAFB?logo=react&logoColor=0B132B)
+![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 
-## Open session history in a browser
+**AI Council** is a local-first deliberation engine and web workspace for turning complex engineering tasks into verified implementation prompts. Instead of trusting a single unverified model pass, AI Council orchestrates **independent proposals, schema-validated cross-examination, author rebuttal, targeted revision, synthesis, and requirement coverage verification** across local **Ollama** models and optional **Codex** cloud runs.
 
-From the project directory, use Python 3.12 or later and Node 20.19+ in the 20.x series or Node 22.12+. These commands build the React client and start the local FastAPI server.
+<p align="center">
+  <img src="docs/assets/session-detail.png" alt="AI Council session detail showing synthesized prompt, requirement coverage, and saved stages" width="100%" />
+</p>
+
+<p align="center">
+  <img src="docs/assets/new-session-dark.png" alt="AI Council dark-mode New Local Session workspace" width="100%" />
+</p>
+
+---
+
+## Key Engineering Highlights
+
+- **Deterministic 6-Stage Deliberation State Machine:** Every completed stage commits immediately to a local SQLite v5 store (`.council-local/council.sqlite3`). Interrupted, cancelled, or failed sessions preserve prior stages and resume cleanly without repeating completed inference.
+- **Anti-Hallucination Citation Guards:** Cross-examination findings, rebuttals, and final coverage assessments are validated against strict JSON schemas, reject duplicate JSON keys, and require **contiguous verbatim quotes** from the task or proposals before a checkpoint is accepted.
+- **Versioned Requirements & SHA-256 File Evidence:** Extract or author structured requirements (`R001`, `R002`, ...) with immutable revisions, stale-stage detection, and project-local file evidence backed by full-file SHA-256 drift checks.
+- **Strict Local/Cloud Security Boundary:** Runs 100% locally against loopback Ollama by default (`0` runtime Python dependencies for the core CLI). Optional hybrid runs require explicit `--allow-cloud` consent, preview every outbound payload on `stderr`, enforce a durable 2-call Codex ledger in SQLite, and execute Codex in a read-only sandbox with tool calls disabled.
+- **Loopback Web Workspace with Live SSE & Safe Cancellation:** Built with FastAPI, React 19, TypeScript, and Tailwind CSS v4. Shares the CLI's cross-process GPU workload lock, streams provisional stage output over Server-Sent Events, and serializes cancellation at checkpoint boundaries.
+
+---
+
+## Deliberation Workflow
+
+```mermaid
+flowchart LR
+    A["1. Intake & Requirements (R001..R00N)"] --> B["2. Independent Proposals (Ollama / Codex)"]
+    B --> C["3. Cross-Examination (Verbatim Quote Check)"]
+    C --> D["4. Proposer Rebuttal & Revision"]
+    D --> E["5. Master Prompt Synthesis"]
+    E --> F["6. Coverage Verification & SHA-256 Evidence"]
+```
+
+For deep details on SQLite schema migrations, grounding invariants, and concurrency controls, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [SECURITY.md](SECURITY.md).
+
+---
+
+## Quickstart: Web Workspace
+
+Requires **Python 3.12+** (`0` dependencies for the CLI; FastAPI + Uvicorn for the web server), **Node.js 20.19+ / 22.12+**, and a running local **Ollama** daemon.
 
 ```powershell
 python -m venv .venv
@@ -14,100 +55,99 @@ npm --prefix web run build
 .\.venv\Scripts\python.exe -m ai_council.web
 ```
 
-Open [AI Council on localhost](http://127.0.0.1:8765/). With Ollama running, select **New session**, enter the task, choose an installed model and context, then select **Start local council**. The browser opens the saved session and updates completed stages automatically. This form runs locally and uses the same workload lock and SQLite database as the CLI.
+Open **`http://127.0.0.1:8765/`** in your browser:
+- Select **New session**, enter a task (up to 3,000 UTF-8 bytes), choose an installed Ollama model and context window (`8,192` or `16,384` tokens), and click **Start local council**.
+- Watch live stage progress and provisional streamed output, or click **Cancel session** to stop cleanly while preserving earlier checkpoints.
+- Browse the 50 most recent sessions, search tasks, inspect individual stage checkpoints and final coverage assessments, or copy the synthesized implementation prompt.
 
-The page lists up to 50 recent sessions. Search their tasks, open saved stages, inspect final coverage, and copy the prompt. Select **Refresh** to find runs started from PowerShell. Use the CLI to resume interrupted or failed sessions and to migrate older databases before opening their history. Ctrl+C stops the web server after the in-flight provider call finishes or times out. Saved checkpoints remain available for CLI resumption.
+---
 
-## Run the council
+## CLI Usage
 
-Use Python 3.12 or later and start Ollama. Run the following in the project directory.
-
+### 1. Run a Local Council
 ```powershell
 python -m ai_council models
 python -m ai_council run --model 'gemma4:12b' 'Design a deterministic CSV validator for inventory imports.'
 ```
+- Uses sequential local inference at `8,192` tokens by default; pass `--context 16384` on capable hardware for larger prompts.
+- Pass `--json` to emit the full structured transcript, findings, rebuttal decisions, coverage report, and token/timing metrics (or `-` to read the task from `stdin`).
 
-Use a model name returned by `models`. The default run is local. It submits requests sequentially and uses one selected model at an 8,192-token context. On a model and hardware that support it, pass `--context 16384` to `run` or `resume` for larger prompts. The chosen context applies to the current command. If the prompt still exceeds its budget, the command stops and preserves any completed stages. To save the transcript and measured metrics, pass `--json` and redirect stdout. Pass `-` as the task to read up to 3,000 UTF-8 bytes from stdin.
-
-The local reviewer returns up to six structured findings before synthesis. `run --json`, `resume --json`, and `show` include the structured findings and an open-assumptions list for sessions with a structured review. Findings cite the original task or a proposal verbatim and use the registered requirement IDs where applicable. These are review suggestions. File evidence and human verification are recorded separately. If a review contains an invalid citation or identifier, a later `resume` can retry the review while reusing saved proposals.
-
-New sessions ask Ollama to accept, reject, or leave each assigned finding unresolved. The revision stage requests changes for accepted findings and synthesis receives the revised proposal. Reports distinguish the original citations from revised text. In a hybrid run the two Codex calls remain the independent proposal and synthesis. Codex findings that have no author response stay marked unresolved. Existing sessions resume on their original stage order.
-
-After saving synthesis, new sessions ask Ollama to assess the original task, every applicable approved requirement, and every critical finding. The `final_verification` report in `run --json`, `resume --json`, and `show` includes the assessment, supporting quotations, and open targets. A completed session can have open coverage gaps. Human verification remains a separate evidence decision. Plain-text commands keep the copyable prompt on stdout and report coverage on stderr.
-
-## Review requirements before running
-
-Use `prepare` to extract requirements with Ollama and save a draft with stable IDs. Check the original quotes, interpretations, priorities, and acceptance criteria. For a manually entered draft, pass one or more `--requirement` options.
+### 2. Review & Version Requirements Before Running
+Extract candidate requirements with Ollama (or pass `--requirement` manually), refine acceptance criteria, and execute against a pinned revision snapshot:
 
 ```powershell
 $draft = python -m ai_council prepare --model 'gemma4:12b' 'Export a UTF-8 CSV without changing the source.' | ConvertFrom-Json
-$draft.registry.entries
-$reviewed = python -m ai_council revise $draft.id --revision $draft.registry.revision --requirement-id R001 --acceptance-criterion 'The output parses as UTF-8 CSV.' | ConvertFrom-Json
+$reviewed = python -m ai_council revise $draft.id --revision $draft.registry.revision `
+  --requirement-id R001 --acceptance-criterion 'The output parses as valid UTF-8 CSV.' | ConvertFrom-Json
 python -m ai_council run --session-id $reviewed.id --revision $reviewed.registry.revision --json
 ```
+`revise` also supports `--interpretation`, `--priority`, `--status pending|not_applicable`, and `--add`. Later edits create a new revision and automatically flag checkpoints from older revisions as stale.
 
-`revise` also accepts `--interpretation`, `--priority`, and `--status pending|not_applicable`. Use `--add` in place of `--requirement-id` to record a requirement the model missed. Each edit creates a new revision. Approval applies to the revision passed to `run`, and a later edit flags outputs from an older revision as stale. `show` includes the revision history and affected completed stages. The original task and quotes stay intact. The CLI currently accepts up to 500 UTF-8 bytes per requirement text field. Execution uses the provider's context budget without truncating the registry.
-
-## Record local evidence
-
-Select a project-relative UTF-8 text file and its inclusive line range. Use the reviewed session ID and revision, the requirement ID, and the path and lines you inspected.
+### 3. Record SHA-256 Local File Evidence
+Attach project-relative UTF-8 file and line-range proof to a requirement without sending file contents to any LLM:
 
 ```powershell
-$proof = python -m ai_council evidence add $sessionId --revision $revision --requirement-id R001 --file $sourcePath --start-line $startLine --end-line $endLine | ConvertFrom-Json
-python -m ai_council evidence verify $sessionId --revision $revision --requirement-id R001 --status verified --evidence $proof.id --note 'I checked the cited lines against the acceptance criterion.'
+$proof = python -m ai_council evidence add $sessionId --revision $revision `
+  --requirement-id R001 --file ai_council/workflow.py --start-line 1 --end-line 45 | ConvertFrom-Json
+python -m ai_council evidence verify $sessionId --revision $revision `
+  --requirement-id R001 --status verified --evidence $proof.id `
+  --note 'Verified implementation against acceptance criterion.'
 python -m ai_council evidence list $sessionId --revision $revision
 ```
+If the referenced file changes on disk, `list` and `show` automatically downgrade effective status to `unresolved` while preserving the audit history.
 
-The evidence registry stores the path, line range, and SHA-256 of the entire file. It keeps file contents away from prompts and exports. The human verification decision explains why the evidence supports the requirement. `covered` can record coverage before that check. `verified` requires a current reference for the same requirement and revision. If the file changes or becomes unavailable, `list` and `show` report the requirement as `unresolved` and preserve the original decision in history. A new requirements revision has its own evidence and decisions.
-
-## Run a hybrid council
-
-Sign in to the official Codex CLI with ChatGPT. The hybrid run allows two Codex calls, one independent proposal and one synthesis. `--allow-cloud` authorizes sending the original task, any approved requirement interpretations and acceptance criteria, and local model outputs to Codex for this run. The CLI shows each cloud-bound payload on stderr immediately before sending it. Supply only content authorized for cloud use.
+### 4. Run a Hybrid Council (Ollama + Codex)
+With the official Codex CLI authenticated via ChatGPT, `--allow-cloud` authorizes up to **two** cloud calls (one independent proposal and one final synthesis) after previewing each outbound payload on `stderr`:
 
 ```powershell
 codex login status
-python -m ai_council run --model 'gemma4:12b' --allow-cloud --codex-model 'gpt-6.2-sol' --codex-effort low --json 'Design a deterministic CSV validator for inventory imports.' > council-run.json
+python -m ai_council run --model 'gemma4:12b' --allow-cloud `
+  --codex-model 'gpt-6.2-sol' --codex-effort low --json `
+  'Design a deterministic CSV validator for inventory imports.' > council-run.json
 ```
 
-Use `--codex-exe` to locate the native executable if necessary. Codex runs in a temporary directory with a read-only sandbox, approval escalation disabled, and model tool features disabled where supported. The adapter checks for a ChatGPT login and starts an ephemeral session. Outputs are treated as text. Use Ctrl+C to cancel. Ollama can take time to release the request and its model after the client disconnects.
-
-## Find a saved session
-
-The CLI stores task text, completed stages, results, and usage in the local SQLite database at `.council-local/council.sqlite3`. Both workflow modes save each completed stage. Protect the database as you would the original inputs.
-
+### 5. Inspect History & Resume Interrupted Sessions
 ```powershell
 python -m ai_council history
 python -m ai_council show <session-id>
 python -m ai_council resume <session-id> --json
 ```
+`resume` reuses all valid checkpoints from SQLite. Workflow v3 hybrid sessions that already saved synthesis complete final coverage verification locally using Ollama alone.
 
-Use `resume` for a failed, cancelled, or interrupted session. It reuses completed stages, the saved Ollama model, and the approved requirements revision. JSON lists reused stages. An edited requirements revision requires a new reviewed run.
+---
 
-For a hybrid session with a pending Codex stage, add `--allow-cloud` again. The app preserves any explicit Codex model and reasoning effort and previews the remaining payloads. A workflow version 3 session with synthesis already saved can finish verification locally with plain `resume`. The session tracks up to two Codex dispatch attempts in SQLite. An attempt that has no saved checkpoint has an uncertain outcome. Start a newly authorized run in that case, or if the session predates cloud attempt tracking. `show` includes the recorded attempts and remaining budget.
+## Hardware Benchmarking (AMD Radeon RX 9070 XT)
 
-## Benchmark local models
+AI Council includes a sequential model benchmark runner and a Windows GPU/VRAM telemetry wrapper tested across `gemma4:12b`, `gpt-oss:20b`, `qwen3.8:27b`, `mimo-v2.6:9b`, and `qwen3.5:9b` under native ROCm 7.1:
 
 ```powershell
 python -m ai_council benchmark --model 'gemma4:12b' --model 'qwen3.5:9b'
 .\scripts\measure-benchmark.ps1 -Model 'gemma4:12b','qwen3.5:9b'
 ```
 
-The benchmark runs one model and context at a time. Start it with an idle Ollama server and let the currently loaded model unload first. The default contexts are 4,096, 8,192, and 16,384 tokens. The Windows wrapper records adapter memory, Ollama engine utilization, and system RAM where available. See [benchmark procedure and results](docs/BENCHMARKS.md).
+- Measured throughput, load latency, GPU offload residency, and peak VRAM/RAM tables: [docs/BENCHMARKS.md](docs/BENCHMARKS.md)
+- Windows 11 ROCm / Vulkan inference backend notes: [docs/HARDWARE_COMPATIBILITY.md](docs/HARDWARE_COMPATIBILITY.md)
 
-## Development
+---
+
+## Testing & Verification
 
 ```powershell
+# 1. Core CLI & SQLite state-machine unit suite (stdlib only, 91 tests)
 python -m unittest discover -s tests -v
-```
 
-After building the web client, run the web checks from PowerShell with Google Chrome installed.
-
-```powershell
+# 2. FastAPI & SSE cancellation suite (16 tests)
 .\.venv\Scripts\python.exe -m unittest discover -s tests/web -v
+
+# 3. Frontend TypeScript check, Vite build & Chrome Playwright E2E suite (5 scenarios)
+npm --prefix web run build
+$env:NO_PROXY = "127.0.0.1,localhost"
 $env:PATH = (Resolve-Path .venv/Scripts).Path + [IO.Path]::PathSeparator + $env:PATH
 npm --prefix web test
 ```
 
-See the [master prompt checklist](docs/REQUIREMENTS.md) and [handoff](docs/HANDOFF.md) for what is complete and where to continue.
+---
 
-Read the [project brief](PROJECT_BRIEF.md), [hardware addendum](HARDWARE_ADDENDUM.md), [requirements status](docs/REQUIREMENTS.md), and [development handoff](docs/DEVELOPMENT_STATUS.md).
+## License
+
+Released under the [MIT License](LICENSE).
