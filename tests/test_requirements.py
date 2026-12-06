@@ -58,7 +58,7 @@ class RequirementExtractionTests(unittest.TestCase):
         self.assertEqual(entries[-1]["id"], "R013")
 
     def test_approved_registry_is_available_to_each_stage(self):
-        local = FixtureModel("local proposal", "review")
+        local = FixtureModel("local proposal", '{"findings":[]}')
         cloud = FixtureModel("cloud proposal", "final")
         previews = []
         entry = manual_requirements(["Never change the input."])
@@ -88,7 +88,7 @@ class RequirementStoreTests(unittest.TestCase):
                     self.fail("An unapproved revision started executing.")
             with store.session(TASK, "fixture", None, hybrid=False, prepared_id=session_id, revision=2) as session:
                 self.assertEqual(session[0], session_id)
-                run_council(TASK, FixtureModel("proposal", "review", "final"), checkpoint=session[1])
+                run_council(TASK, FixtureModel("proposal", '{"findings":[]}', "final"), checkpoint=session[1])
             store.revise_requirements(session_id, 2, addition="No network.", priority="required")
         with open_store(self.path) as store:
             recorded = store.get(session_id)
@@ -156,7 +156,7 @@ class RequirementStoreTests(unittest.TestCase):
 
         with (
             patch("ai_council.__main__.open_store", db),
-            patch("ai_council.__main__.Ollama", return_value=FixtureModel("proposal", "review", "final")) as factory,
+            patch("ai_council.__main__.Ollama", return_value=FixtureModel("proposal", '{"findings":[]}', "final")) as factory,
         ):
             status, draft = command("prepare", "--model", "fixture", "--requirement", "Export CSV.", TASK)
             self.assertEqual(status, 0)
@@ -198,7 +198,7 @@ class RequirementStoreTests(unittest.TestCase):
             with open_store(path) as store:
                 yield store
 
-        local = ConcurrentEditModel("proposal", "review", "final")
+        local = ConcurrentEditModel("proposal", '{"findings":[]}', "final")
         with (
             patch("ai_council.__main__.open_store", db),
             patch("ai_council.__main__.Ollama", return_value=local),

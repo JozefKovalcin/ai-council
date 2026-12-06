@@ -5,9 +5,10 @@ import sqlite3
 from uuid import uuid4
 
 from .evidence import EvidenceRegistry
+from .findings import findings_report
 from .providers import ProviderError
 from .requirements import revise_entries
-from .workflow import CLOUD_STAGES, completed_stage_text, stage_order
+from .workflow import CLOUD_STAGES, completed_stages, stage_order
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -195,7 +196,7 @@ class SessionStore:
                 raise ValueError("The session status must be failed, cancelled, or interrupted to resume.")
             if saved["requirements_revision"] != (saved["registry"] or {}).get("revision"):
                 raise ValueError("The requirements revision changed. Start a newly reviewed run.")
-            completed = completed_stage_text(saved["steps"], hybrid)
+            completed = completed_stages(saved["steps"], hybrid)
             if hybrid:
                 self._check_cloud_progress(saved["cloud_usage"], completed)
             self.connection.execute("UPDATE sessions SET status='running', error=NULL WHERE id=?", (session_id,))
@@ -231,7 +232,7 @@ class SessionStore:
             saved = self._snapshot(session_id)
             if saved is None or saved["status"] != "running" or saved["mode"] != "hybrid":
                 raise ValueError("Cloud attempts require an active hybrid session.")
-            completed = completed_stage_text(saved["steps"], hybrid=True)
+            completed = completed_stages(saved["steps"], hybrid=True)
             self._check_cloud_progress(saved["cloud_usage"], completed)
             if stage not in CLOUD_STAGES or stage != stage_order(True)[len(completed)]:
                 raise ValueError("The requested cloud stage is out of order.")
@@ -346,12 +347,15 @@ class SessionStore:
         ]
         final = steps[-1]["text"] if row["status"] == "complete" else None
         registry = history[-1] if history else None
-        stale = row["requirements_revision"] is not None and row["requirements_revision"] != (
-            registry or {}
-        ).get("revision")
+        revision = row["requirements_revision"]
+        stale = revision is not None and revision != (registry or {}).get("revision")
+        approved = () if revision is None else next(
+            (version["entries"] for version in history if version["revision"] == revision), None,
+        )
         return {
             **dict(row), "steps": steps, "final": final, "registry": registry,
             "cloud_usage": self._cloud_usage(session_id),
             "requirement_history": history,
             "stale_stages": [step["stage"] for step in steps] if stale else [],
+            **findings_report(steps, row["task"], approved),
         }

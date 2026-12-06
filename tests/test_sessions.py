@@ -12,7 +12,7 @@ class FixtureProvider:
     def __init__(self, *outputs):
         self.outputs = iter(outputs)
 
-    def generate(self, prompt):
+    def generate(self, prompt, *, format_schema=None):
         output = next(self.outputs)
         if isinstance(output, Exception):
             raise output
@@ -25,7 +25,7 @@ class SessionTests(unittest.TestCase):
             path = Path(directory) / "council.db"
             with open_store(path) as store, store.session("task", "fixture", None, hybrid=False) as session:
                 session_id, save = session
-                result = run_council("task", FixtureProvider("proposal", "review", "final"), checkpoint=save)
+                result = run_council("task", FixtureProvider("proposal", '{"findings":[]}', "final"), checkpoint=save)
             with open_store(path) as store:
                 recorded = store.get(session_id)
                 self.assertEqual(store.recent()[0]["id"], session_id)

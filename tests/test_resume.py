@@ -19,7 +19,7 @@ class FixtureModel:
         self.prompts = []
         self.outputs = iter(outputs)
 
-    def generate(self, prompt):
+    def generate(self, prompt, *, format_schema=None):
         self.prompts.append(json.loads(prompt)["input"])
         output = next(self.outputs)
         if isinstance(output, Exception):
@@ -59,7 +59,7 @@ class ResumeTests(unittest.TestCase):
             with open_store(self.path) as store:
                 yield store
 
-        model = FixtureModel("new review", "final response")
+        model = FixtureModel('{"findings":[]}', "final response")
         with (
             patch("ai_council.__main__.open_store", db),
             patch("ai_council.__main__.Ollama", return_value=model),
@@ -74,7 +74,7 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual(summary["steps"][0:1], old_steps)
         self.assertEqual(len(model.prompts), 2)
         self.assertEqual(model.prompts[0]["ollama_proposal"], "saved proposal")
-        self.assertEqual(model.prompts[1]["ollama_review"], "new review")
+        self.assertEqual(model.prompts[1]["ollama_review"], [])
         self.assertEqual(model.prompts[1]["requirements"][0]["id"], "R001")
         codex.assert_not_called()
         with open_store(self.path) as store:
@@ -153,7 +153,7 @@ class ResumeTests(unittest.TestCase):
             with open_store(self.path) as store:
                 yield store
 
-        local = FixtureModel("new review")
+        local = FixtureModel('{"findings":[]}')
         cloud = FixtureModel("new synthesis")
         with (
             patch("ai_council.__main__.open_store", db),
@@ -168,7 +168,7 @@ class ResumeTests(unittest.TestCase):
             self.assertEqual(main(["resume", session, "--allow-cloud", "--json"]), 0)
         exported = json.loads(output.getvalue())
         self.assertEqual(exported["reused_stages"], ["ollama_proposal", "codex_proposal"])
-        self.assertEqual(cloud.prompts[0]["ollama_review"], "new review")
+        self.assertEqual(cloud.prompts[0]["ollama_review"], [])
         self.assertEqual(len(cloud.prompts), 1)
         self.assertEqual(exported["cloud_usage"]["attempted_stages"], ["codex_proposal", "synthesis"])
         self.assertEqual(exported["cloud_usage"]["remaining"], 0)
@@ -241,7 +241,7 @@ class ResumeTests(unittest.TestCase):
                         return super().generate(prompt)
 
                 run_council(
-                    "task", FixtureModel("proposal", "review"), LedgerModel("cloud proposal", "final"),
+                    "task", FixtureModel("proposal", '{"findings":[]}'), LedgerModel("cloud proposal", "final"),
                     preview, checkpoint=save, before_cloud=lambda stage: store.reserve_cloud(session, stage),
                 )
             self.assertEqual(attempts_at_preview, [[], ["codex_proposal"]])

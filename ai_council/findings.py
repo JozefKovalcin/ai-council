@@ -1,0 +1,106 @@
+import json
+
+from .providers import ProviderError
+
+
+_CATEGORIES = ("requirement_gap", "contradiction", "assumption", "unsupported_claim", "technical_risk", "tradeoff")
+_SEVERITIES = ("critical", "important", "minor")
+_SOURCES = ("task", "ollama_proposal", "codex_proposal")
+_MAX_FINDINGS = 6
+_PROPERTIES = {
+    "category": {"type": "string", "enum": list(_CATEGORIES)},
+    "severity": {"type": "string", "enum": list(_SEVERITIES)},
+    "requirement_ids": {"type": "array", "items": {"type": "string"}},
+    "source": {"type": "string", "enum": list(_SOURCES)},
+    "quote": {"type": "string"},
+    "summary": {"type": "string"},
+    "recommendation": {"type": "string"},
+}
+REVIEW_SCHEMA = {
+    "type": "object",
+    "properties": {"findings": {
+        "type": "array", "maxItems": _MAX_FINDINGS,
+        "items": {
+            "type": "object", "properties": _PROPERTIES,
+            "required": list(_PROPERTIES), "additionalProperties": False,
+        },
+    }},
+    "required": ["findings"],
+    "additionalProperties": False,
+}
+
+
+def _unique_keys(pairs):
+    value = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError("Duplicate JSON key.")
+        value[key] = item
+    return value
+
+
+def parse_review(raw, inputs):
+    known_ids = {entry["id"] for entry in inputs.get("requirements", ())}
+    try:
+        body = json.loads(raw, object_pairs_hook=_unique_keys)
+    except (ValueError, RecursionError):
+        raise ProviderError("The reviewer returned invalid JSON.") from None
+    if not isinstance(body, dict) or set(body) != {"findings"}:
+        raise ProviderError("The reviewer returned an invalid findings report.")
+    findings = body["findings"]
+    if not isinstance(findings, list) or len(findings) > _MAX_FINDINGS:
+        raise ProviderError("The reviewer returned an invalid findings list.")
+
+    validated = []
+    seen = set()
+    for item in findings:
+        if not isinstance(item, dict) or set(item) != set(_PROPERTIES):
+            raise ProviderError("The reviewer returned an invalid finding.")
+        if item["category"] not in _CATEGORIES or item["severity"] not in _SEVERITIES:
+            raise ProviderError("The reviewer returned an unknown category or severity.")
+        for field in ("quote", "summary", "recommendation"):
+            value = item[field]
+            try:
+                valid = isinstance(value, str) and value.strip() and len(value.encode("utf-8")) <= 500
+            except UnicodeEncodeError:
+                valid = False
+            if not valid:
+                raise ProviderError("A finding has missing or oversized text.")
+        source = item["source"]
+        if source not in _SOURCES or item["quote"] not in inputs.get(source, ""):
+            raise ProviderError("A finding quote does not match an available task or proposal.")
+        ids = item["requirement_ids"]
+        if not isinstance(ids, list) or not all(isinstance(value, str) and value in known_ids for value in ids):
+            raise ProviderError("A finding cites an unknown requirement.")
+        key = (
+            item["category"], item["severity"], source, item["quote"], frozenset(ids),
+            item["summary"], item["recommendation"],
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        validated.append({
+            **item, "requirement_ids": list(dict.fromkeys(ids)), "id": f"F{len(validated) + 1:03}",
+            "classification": "assumption" if item["category"] == "assumption" else "unverified",
+        })
+    return validated
+
+
+def findings_report(steps, task, requirements):
+    review = next((step for step in steps if step["stage"] == "cross_examination" and "findings" in step), None)
+    if review is None:
+        return {}
+    if requirements is None:
+        raise ProviderError("The approved revision for the stored review is missing.")
+    inputs = {"task": task, "requirements": requirements}
+    inputs.update({step["stage"]: step["text"] for step in steps if step["stage"] in _SOURCES[1:]})
+    try:
+        findings = parse_review(review["text"], inputs)
+    except ProviderError as error:
+        raise ProviderError(f"The stored review is invalid. {error}") from None
+    if findings != review["findings"]:
+        raise ProviderError("The stored review does not match its saved findings.")
+    return {
+        "findings": findings,
+        "unresolved_assumptions": [item for item in findings if item["classification"] == "assumption"],
+    }

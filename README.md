@@ -13,6 +13,8 @@ python -m ai_council run --model 'gemma4:12b' 'Design a deterministic CSV valida
 
 Use a model name returned by `models`. The default run is local. It submits requests sequentially and uses one selected model at an 8,192-token context. To save the transcript and measured metrics, pass `--json` and redirect stdout. Pass `-` as the task to read up to 3,000 UTF-8 bytes from stdin.
 
+The local reviewer returns up to six structured findings before synthesis. `run --json`, `resume --json`, and `show` include the structured findings and an open-assumptions list for sessions with a structured review. Findings cite the original task or a proposal verbatim and use the registered requirement IDs where applicable. These are review suggestions. File evidence and human verification are recorded separately. If a review contains an invalid citation or identifier, a later `resume` can retry the review while reusing saved proposals.
+
 ## Review requirements before running
 
 Use `prepare` to extract requirements with Ollama and save a draft with stable IDs. Check the original quotes, interpretations, priorities, and acceptance criteria. For a manually entered draft, pass one or more `--requirement` options.

@@ -10,7 +10,7 @@ class RecordingProvider:
         self.responses = iter(responses)
         self.prompts = []
 
-    def generate(self, prompt):
+    def generate(self, prompt, *, format_schema=None):
         self.prompts.append(json.loads(prompt))
         response = next(self.responses)
         if isinstance(response, Exception):
@@ -20,7 +20,11 @@ class RecordingProvider:
 
 class CouncilTests(unittest.TestCase):
     def test_hybrid_exchanges_outputs_after_independent_proposals(self):
-        local = RecordingProvider("local proposal", "local finding")
+        local = RecordingProvider("local proposal", json.dumps({"findings": [{
+            "category": "technical_risk", "severity": "important", "requirement_ids": [],
+            "source": "codex_proposal", "quote": "cloud proposal",
+            "summary": "local finding", "recommendation": "Review the proposed approach.",
+        }]}))
         cloud = RecordingProvider("cloud proposal", "final prompt")
         previews = []
 
@@ -29,7 +33,7 @@ class CouncilTests(unittest.TestCase):
         self.assertEqual(local.prompts[0]["input"], {"task": "original task"})
         self.assertEqual(cloud.prompts[0]["input"], {"task": "original task"})
         self.assertEqual(local.prompts[1]["input"]["codex_proposal"], "cloud proposal")
-        self.assertEqual(cloud.prompts[1]["input"]["ollama_review"], "local finding")
+        self.assertEqual(cloud.prompts[1]["input"]["ollama_review"][0]["summary"], "local finding")
         self.assertEqual(len(previews), 2)
         self.assertEqual([json.loads(prompt) for prompt in previews], cloud.prompts)
         self.assertEqual(result["final"], "final prompt")
@@ -39,7 +43,7 @@ class CouncilTests(unittest.TestCase):
         )
 
     def test_local_only_uses_ollama_for_all_three_stages(self):
-        local = RecordingProvider("proposal", "finding", "final")
+        local = RecordingProvider("proposal", '{"findings":[]}', "final")
         result = run_council("task", local)
         self.assertEqual(result["final"], "final")
         self.assertEqual([step["provider"] for step in result["steps"]], ["ollama"] * 3)
