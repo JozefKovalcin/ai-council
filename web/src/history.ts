@@ -38,6 +38,7 @@ export type SessionDetail = Session & {
   steps: Checkpoint[]
   final_verification: Coverage | null
   stale_stages: string[]
+  live: boolean
 }
 
 type LoadResult<T> = { data: T } | { error: string }

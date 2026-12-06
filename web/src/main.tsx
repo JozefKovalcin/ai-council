@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client'
 import type { Checkpoint, Coverage, Session, SessionDetail } from './history'
 import { useHistoryRequest, useHistoryRoute } from './history'
 import { NewSession } from './NewSession'
+import { LiveProgress } from './LiveProgress'
 import './style.css'
 
 const stages: Record<string, string> = {
@@ -121,7 +122,9 @@ function SessionView({ item }: { item: SessionDetail }) {
           <details className="task-details"><summary>Original task</summary><p className="plain-text">{item.task}</p></details>
         )}
       </header>
-      {item.status === 'running' && <p className="run-progress" role="status">Session in progress. Saved stages update automatically.</p>}
+      {item.status === 'running' && (item.live
+        ? <LiveProgress id={item.id} stages={stages} />
+        : <p className="run-progress" role="status">Session in progress. Saved stages update automatically.</p>)}
       {item.mode === 'local' && item.stale_stages.length === 0 && ['failed', 'interrupted', 'cancelled'].includes(item.status) && (
         <p className="coverage-note stale">To continue from saved stages, run <code>python -m ai_council resume {item.id}</code> from PowerShell.</p>
       )}

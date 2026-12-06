@@ -1,4 +1,5 @@
 """Serve a disposable session database to the browser tests."""
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import sleep
@@ -28,10 +29,17 @@ def fixture_ollama(model="", *, timeout=120, context=8192):
         def models(self):
             return [{"name": "browser-test-model"}]
 
-        def generate(self, prompt, *, format_schema=None):
+        def generate(self, prompt, *, format_schema=None, on_text=None):
+            output = super().generate(prompt, format_schema=format_schema)
             if format_schema is None:
-                sleep(0.7)
-            return super().generate(prompt, format_schema=format_schema)
+                chunk = len(output.text) // 2
+                if on_text:
+                    on_text(output.text[:chunk])
+                slow = json.loads(prompt)["input"]["task"].startswith("Cancel the local fixture")
+                sleep(3 if slow and output.text.startswith("Validate") else 0.7)
+                if on_text:
+                    on_text(output.text[chunk:])
+            return output
 
     return LocalFixture(
         "Local proposal saved.", '{"findings":[]}', "Validate CSV with the local parser.",

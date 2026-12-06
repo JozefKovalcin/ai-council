@@ -2,18 +2,77 @@ from concurrent.futures import Future
 import logging
 import sqlite3
 from threading import Event, Lock, Thread
+from time import monotonic
 
-from .providers import ProviderError
+from .providers import MAX_GENERATION_BYTES, ProviderError
 from .sessions import SessionCancelled, open_history, open_store
-from .workflow import LATEST_WORKFLOW, run_council
+from .workflow import LATEST_WORKFLOW, run_council, stage_order
 from .workload import WorkloadBusy, local_workload
 
 
 log = logging.getLogger(__name__)
+_TEXT_STAGES = {"ollama_proposal", "revision", "synthesis"}
+_LOCAL_TERMINAL_STAGE = stage_order(False, LATEST_WORKFLOW)[-1]
 
 
 class UnknownLocalModel(ValueError):
     pass
+
+
+class LiveRun:
+    def __init__(self, session_id):
+        self.id = session_id
+        self.lock = Lock()
+        self.started = monotonic()
+        self.stage = None
+        self.text = ""
+        self.cancelling = False
+        self.cancellable = True
+
+    def snapshot(self):
+        with self.lock:
+            return {
+                "stage": self.stage, "text": self.text, "elapsed_seconds": int(monotonic() - self.started),
+                "cancelling": self.cancelling, "cancellable": self.cancellable,
+            }
+
+    def cancel(self):
+        with self.lock:
+            if not self.cancellable:
+                return False
+            self.cancelling = True
+            self.text = ""
+            return True
+
+    def _check_cancelled(self):
+        if self.cancelling:
+            raise SessionCancelled()
+
+    def begin(self, stage):
+        with self.lock:
+            self._check_cancelled()
+            self.stage = stage
+            self.text = ""
+
+    def append(self, stage, fragment):
+        with self.lock:
+            self._check_cancelled()
+            if stage in _TEXT_STAGES:
+                preview = (self.text + fragment).encode("utf-8", errors="replace")[:MAX_GENERATION_BYTES]
+                self.text = preview.decode("utf-8", errors="ignore")
+
+    def checkpoint(self, save, step):
+        with self.lock:
+            self._check_cancelled()
+            save(step)
+            self.text = ""
+            if step["stage"] == _LOCAL_TERMINAL_STAGE:
+                self.cancellable = False
+
+    def seal(self):
+        with self.lock:
+            self.cancellable = False
+            self._check_cancelled()
 
 
 class LocalRuns:
@@ -23,6 +82,12 @@ class LocalRuns:
         self.ollama = ollama
         self.slot = Lock()
         self.stopping = Event()
+        self._active_lock = Lock()
+        self._active = None
+
+    def active(self, session_id):
+        with self._active_lock:
+            return self._active if self._active is not None and self._active.id == session_id else None
 
     def models(self):
         return sorted({model["name"] for model in self.ollama(timeout=5).models()})
@@ -79,19 +144,27 @@ class LocalRuns:
                     with store.session(
                         task, model, None, hybrid=False, workflow_version=LATEST_WORKFLOW,
                     ) as (session_id, save):
+                        live = LiveRun(session_id)
+                        with self._active_lock:
+                            self._active = live
                         ready.set_result(session_id)
 
                         def save_at_boundary(step):
-                            save(step)
+                            live.checkpoint(save, step)
                             if self.stopping.is_set():
                                 raise SessionCancelled()
 
-                        if self.stopping.is_set():
-                            raise SessionCancelled()
-                        run_council(
-                            task, self.ollama(model, context=context),
-                            checkpoint=save_at_boundary, workflow_version=LATEST_WORKFLOW,
-                        )
+                        try:
+                            if self.stopping.is_set():
+                                raise SessionCancelled()
+                            run_council(
+                                task, self.ollama(model, context=context),
+                                checkpoint=save_at_boundary, workflow_version=LATEST_WORKFLOW,
+                                on_stage=live.begin, on_text=live.append,
+                            )
+                        except Exception:
+                            live.seal()
+                            raise
         except SessionCancelled:
             pass
         except Exception as error:
@@ -100,6 +173,8 @@ class LocalRuns:
             elif not isinstance(error, ProviderError):
                 log.warning("A local session stopped with an internal error.")
         finally:
+            with self._active_lock:
+                self._active = None
             self.slot.release()
             if startup_error is not None:
                 ready.set_exception(startup_error)

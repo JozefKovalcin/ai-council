@@ -4,9 +4,10 @@ from pathlib import Path
 import sqlite3
 from typing import Annotated, Literal
 
-from fastapi import FastAPI, HTTPException, Path as PathParam, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Path as PathParam, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
+from fastapi.sse import EventSourceResponse, ServerSentEvent
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -63,6 +64,7 @@ class SessionDetail(SessionSummary):
     steps: list[Checkpoint]
     stale_stages: list[str]
     final_verification: FinalCoverage | None = None
+    live: bool = False
 
 
 class LocalRunInput(BaseModel):
@@ -72,9 +74,20 @@ class LocalRunInput(BaseModel):
     context: Literal[8192, 16384] = 8192
 
 
-async def local_run_input(request: Request) -> LocalRunInput:
+def require_browser_origin(request: Request):
     if request.headers.getlist("origin") != [f"http://{request.headers.get('host')}"]:
-        raise HTTPException(403, "Start sessions from the local AI Council page.")
+        raise HTTPException(403, "Use the local AI Council page for this action.")
+
+
+def require_local_stream(request: Request):
+    if request.headers.getlist("origin"):
+        require_browser_origin(request)
+    if request.headers.get("sec-fetch-site") not in (None, "none", "same-origin"):
+        raise HTTPException(403, "Open the session on the local AI Council page.")
+
+
+async def local_run_input(request: Request) -> LocalRunInput:
+    require_browser_origin(request)
     if request.headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json":
         raise HTTPException(415, "Send the session as JSON.")
     body = bytearray()
@@ -165,7 +178,34 @@ def create_app(database: Path = DATABASE, *, web_build: Path = WEB_BUILD, ollama
             session = store.get(session_id) if store is not None else None
             if session is None:
                 raise HTTPException(404, "Session not found.")
-            return SessionDetail.model_validate(session)
+            return SessionDetail.model_validate({
+                **session, "live": session["status"] == "running" and local.active(session_id) is not None,
+            })
+
+    @app.get(
+        "/api/sessions/{session_id}/events", response_class=EventSourceResponse,
+        dependencies=[Depends(require_local_stream)],
+    )
+    async def session_events(session_id: SESSION_ID):
+        previous = None
+        for _ in range(75):
+            live = local.active(session_id)
+            if live is None:
+                yield ServerSentEvent(event="finished", data={})
+                return
+            snapshot = await run_in_threadpool(live.snapshot)
+            if snapshot != previous:
+                yield ServerSentEvent(event="progress", data=snapshot, retry=250)
+                previous = snapshot
+            await asyncio.sleep(0.2)
+
+    @app.post("/api/sessions/{session_id}/cancel", status_code=202)
+    def cancel_session(session_id: SESSION_ID, request: Request) -> dict[str, str]:
+        require_browser_origin(request)
+        live = local.active(session_id)
+        if live is None or not live.cancel():
+            raise HTTPException(409, "This session is no longer cancellable from this browser.")
+        return {"status": "cancelling"}
 
     @app.get("/", response_class=FileResponse)
     def index():
@@ -182,7 +222,10 @@ def create_app(database: Path = DATABASE, *, web_build: Path = WEB_BUILD, ollama
 def main():
     import uvicorn
 
-    uvicorn.run(create_app(), host="127.0.0.1", port=8765, access_log=False, proxy_headers=False)
+    uvicorn.run(
+        create_app(), host="127.0.0.1", port=8765, access_log=False, proxy_headers=False,
+        timeout_graceful_shutdown=5,
+    )
 
 
 if __name__ == "__main__":

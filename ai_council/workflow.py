@@ -1,4 +1,5 @@
 from dataclasses import asdict
+from functools import partial
 import json
 from time import monotonic
 
@@ -51,7 +52,8 @@ def validate_task(task):
 
 
 def run_council(task, local, cloud=None, preview_cloud=None, *, checkpoint=None, requirements=None,
-                completed_steps=(), before_cloud=None, workflow_version=LEGACY_WORKFLOW, hybrid=None):
+                completed_steps=(), before_cloud=None, workflow_version=LEGACY_WORKFLOW, hybrid=None,
+                on_stage=None, on_text=None):
     validate_task(task)
     hybrid = cloud is not None if hybrid is None else hybrid
     saved = completed_stages(completed_steps, hybrid, workflow_version)
@@ -71,6 +73,8 @@ def run_council(task, local, cloud=None, preview_cloud=None, *, checkpoint=None,
     def run(stage, instructions, inputs, use_cloud=False, *, schema=None, validate=None, skip_text=None):
         if stage in saved:
             return saved[stage]
+        if on_stage is not None:
+            on_stage(stage)
         if requirements is not None:
             instructions += (
                 " Use the approved requirement interpretations when they clarify or correct the original task. "
@@ -93,6 +97,8 @@ def run_council(task, local, cloud=None, preview_cloud=None, *, checkpoint=None,
         try:
             if skip_text is not None:
                 response = Generation(skip_text, None, {})
+            elif on_text is not None and not use_cloud:
+                response = local.generate(prompt, format_schema=schema, on_text=partial(on_text, stage))
             elif schema is not None:
                 response = local.generate(prompt, format_schema=schema)
             else:

@@ -25,8 +25,11 @@ class FixtureOllama:
     def __init__(self):
         self.started = Event()
         self.release = Event()
+        self.review_started = Event()
+        self.release_review = Event()
         self.unavailable = False
         self.fail_review = False
+        self.block_review = False
         self.contexts = []
         self.outputs = iter([
             "Draft", '{"findings":[]}', "Validate the CSV locally.",
@@ -39,14 +42,24 @@ class FixtureOllama:
             raise ProviderError("Private diagnostic")
         return [{"name": BODY["model"], "private": "metadata"}]
 
-    def generate(self, prompt, *, format_schema=None):
+    def generate(self, prompt, *, format_schema=None, on_text=None):
+        output = next(self.outputs)
         if not self.started.is_set():
+            if on_text:
+                on_text(output[:2])
             self.started.set()
             if not self.release.wait(5):
                 raise ProviderError("Fixture timed out.")
-        elif self.fail_review:
-            raise ProviderError("Private diagnostic")
-        return Generation(next(self.outputs), BODY["model"], {})
+        elif output == '{"findings":[]}':
+            if self.block_review:
+                self.review_started.set()
+                if not self.release_review.wait(5):
+                    raise ProviderError("Fixture review timed out.")
+            if self.fail_review:
+                raise ProviderError("Private diagnostic")
+        if on_text:
+            on_text(output)
+        return Generation(output, BODY["model"], {})
 
     def __call__(self, _model="", _timeout=120, *, context=8192, **_kwargs):
         self.contexts.append(context)
@@ -60,9 +73,9 @@ class RunApiTests(unittest.TestCase):
         self.database = Path(temporary.name) / "council.sqlite3"
         self.client_factory = FixtureOllama()
         app = create_app(self.database, ollama=self.client_factory)
-        self.client = TestClient(app, base_url=ORIGIN)
-        self.addCleanup(self.client.close)
+        self.client = self.enterContext(TestClient(app, base_url=ORIGIN))
         self.addCleanup(self.client_factory.release.set)
+        self.addCleanup(self.client_factory.release_review.set)
 
     def start(self, body=BODY):
         return self.client.post("/api/sessions", json=body, headers={"Origin": ORIGIN})
@@ -147,8 +160,9 @@ class RunApiTests(unittest.TestCase):
             with store.session(TASK, BODY["model"], None, hybrid=False) as (session_id, _):
                 pass
         location = f"/api/sessions/{session_id}"
-        with local_workload(self.database.with_suffix(".lock")), self.client:
-            self.assertEqual(self.client.get(location).json()["status"], "running")
+        with local_workload(self.database.with_suffix(".lock")):
+            with TestClient(create_app(self.database, ollama=self.client_factory), base_url=ORIGIN) as reopened:
+                self.assertEqual(reopened.get(location).json()["status"], "running")
         with TestClient(create_app(self.database, ollama=self.client_factory), base_url=ORIGIN) as restarted:
             self.assertEqual(restarted.get(location).json()["status"], "interrupted")
 
@@ -178,3 +192,43 @@ class RunApiTests(unittest.TestCase):
             result = store.get(session_id)
         self.assertEqual(result["status"], "cancelled")
         self.assertEqual([step["stage"] for step in result["steps"]], ["ollama_proposal"])
+
+    def test_cancel_is_owned_same_origin_and_preserves_saved_stages(self):
+        self.client_factory.block_review = True
+        self.client_factory.fail_review = True
+        self.client_factory.release.set()
+        accepted = self.start()
+        location = accepted.headers["location"]
+        try:
+            self.assertTrue(self.client_factory.review_started.wait(2))
+            self.assertTrue(self.client.get(location).json()["live"])
+            headers = {"Origin": ORIGIN}
+            self.assertEqual(self.client.post(location + "/cancel").status_code, 403)
+            self.assertEqual(self.client.post(location + "/cancel", headers={"Origin": "http://localhost:8765"}).status_code, 403)
+            self.assertEqual(self.client.post("/api/sessions/" + "f" * 32 + "/cancel", headers=headers).status_code, 409)
+            self.assertEqual(self.client.post(location + "/cancel", headers=headers).status_code, 202)
+            self.assertEqual(self.client.post(location + "/cancel", headers=headers).status_code, 202)
+        finally:
+            self.client_factory.release_review.set()
+        result = self.wait_for_terminal(location)
+        self.assertEqual(result["status"], "cancelled")
+        self.assertFalse(result["live"])
+        self.assertEqual([step["stage"] for step in result["steps"]], ["ollama_proposal"])
+        self.assertEqual(self.client.post(location + "/cancel", headers=headers).status_code, 409)
+        stream = self.client.get(location + "/events")
+        self.assertEqual(stream.status_code, 200)
+        self.assertTrue(stream.headers["content-type"].startswith("text/event-stream"))
+        self.assertIn("event: finished", stream.text)
+        self.assertNotIn("Draft", stream.text)
+
+    def test_cancel_interrupts_generation_at_next_fragment(self):
+        accepted = self.start()
+        location = accepted.headers["location"]
+        try:
+            self.assertTrue(self.client_factory.started.wait(2))
+            self.assertEqual(self.client.post(location + "/cancel", headers={"Origin": ORIGIN}).status_code, 202)
+        finally:
+            self.client_factory.release.set()
+        outcome = self.wait_for_terminal(location)
+        self.assertEqual(outcome["status"], "cancelled")
+        self.assertEqual(outcome["steps"], [])

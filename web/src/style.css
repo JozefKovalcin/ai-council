@@ -141,6 +141,11 @@ summary { cursor: pointer; padding: .5rem 0; }
 .empty { max-width: 40rem; }
 .empty p { margin-top: .8rem; color: var(--muted); }
 .run-progress { border-left: 3px solid var(--accent); background: var(--accent-soft); padding: .6rem .85rem; margin-bottom: .85rem; font-size: .88rem; }
+.live-sheet { border-top: 3px solid var(--accent); }
+.live-body { padding: .75rem 1rem; }
+.live-status { font-weight: 650; }
+.live-preview { margin-top: .65rem; border-top: 1px solid var(--line); padding-top: .65rem; }
+.live-preview pre { margin-top: .3rem; max-height: 20rem; overflow-y: auto; }
 .new-session { max-width: 46rem; }
 .run-form { padding: clamp(1rem, 3vw, 1.5rem); }
 .run-form fieldset { display: grid; min-width: 0; gap: .7rem; }

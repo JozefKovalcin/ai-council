@@ -15,6 +15,9 @@ class ProviderError(RuntimeError):
     """A provider failed without exposing its raw diagnostics."""
 
 
+MAX_GENERATION_BYTES = 8000
+
+
 @dataclass(frozen=True)
 class Generation:
     text: str
@@ -24,7 +27,7 @@ class Generation:
     def __post_init__(self):
         if not isinstance(self.text, str) or not self.text.strip():
             raise ProviderError("Provider returned no text.")
-        if len(self.text.encode("utf-8", errors="replace")) > 8000:
+        if len(self.text.encode("utf-8", errors="replace")) > MAX_GENERATION_BYTES:
             raise ProviderError("Provider response exceeded the proof-of-concept limit.")
 
 
