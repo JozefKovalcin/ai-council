@@ -40,6 +40,7 @@ _V4_COLUMNS = {
     "cloud_runs": ("session_id", "codex_effort", "max_calls"),
     "cloud_attempts": ("session_id", "stage", "created_at"),
 }
+_V5_COLUMNS = {**_V4_COLUMNS, "sessions": (*_V4_COLUMNS["sessions"], "workflow_version")}
 
 
 def _check_schema(connection, expected):
@@ -158,6 +159,21 @@ def open_store(path: Path = DATABASE, *, project_root: Path = PROJECT_ROOT):
                 elif version != SCHEMA_VERSION:
                     raise ValueError(f"Unsupported AI Council database schema {version}.")
         yield SessionStore(connection, project_root)
+
+
+@contextmanager
+def open_history(path: Path = DATABASE):
+    try:
+        path.stat()
+    except FileNotFoundError:
+        yield None
+        return
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
+        connection.row_factory = sqlite3.Row
+        if connection.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
+            raise ValueError("The session database is not at the current schema version.")
+        _check_schema(connection, _V5_COLUMNS)
+        yield SessionStore(connection, PROJECT_ROOT)
 
 
 class SessionStore:

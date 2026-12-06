@@ -1,0 +1,43 @@
+import { expect, test } from '@playwright/test'
+
+test('opens saved history, coverage, checkpoints and older sessions from SQLite', async ({ context, page, baseURL }) => {
+  const unexpectedRequests: string[] = []
+  page.on('request', (request) => {
+    if (new URL(request.url()).origin !== baseURL) unexpectedRequests.push(request.url())
+  })
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'])
+  await page.goto('/')
+  const detail = page.getByRole('main')
+  await expect(detail.getByRole('heading', { name: 'Validate CSV offline without changing the source.' })).toBeVisible()
+  await expect(detail.getByRole('heading', { name: 'Final coverage' })).toBeVisible()
+  await expect(detail.getByText('R002', { exact: true })).toBeVisible()
+  await expect(detail.getByRole('region', { name: 'Final prompt' }).getByText(/<img src=x onerror=alert\(1\)>/)).toBeVisible()
+  await expect(detail.locator('img')).toHaveCount(0)
+  await detail.getByRole('button', { name: 'Copy prompt' }).click()
+  await expect(detail.getByRole('status')).toHaveText('Copied')
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toContain('Validate CSV offline.')
+  const proposal = detail.getByRole('group').filter({ hasText: 'Local proposal' })
+  await proposal.getByText('Local proposal', { exact: true }).click()
+  await expect(proposal.getByText('Proposal', { exact: true })).toBeVisible()
+  await page.getByRole('link', { name: /Review a saved draft/ }).click()
+  await expect(detail.getByRole('heading', { name: 'Saved synthesis' })).toBeVisible()
+  await expect(detail.getByText('Final verification has yet to be saved.')).toBeVisible()
+  await expect(detail.getByRole('heading', { name: 'Final coverage' })).toHaveCount(0)
+  await page.reload()
+  await expect(detail.getByRole('heading', { name: 'Review a saved draft.' })).toBeVisible()
+  await page.getByRole('searchbox').fill('older workflow')
+  await expect(page.getByRole('navigation').getByRole('link')).toHaveCount(1)
+  await page.getByRole('link', { name: /Recover an older workflow/ }).click()
+  await expect(detail.getByRole('region', { name: 'Final prompt' }).getByText('Legacy final', { exact: true })).toBeVisible()
+  await expect(detail.getByRole('heading', { name: 'Final coverage' })).toHaveCount(0)
+  expect(unexpectedRequests).toEqual([])
+})
+
+test('fits a narrow viewport and offers dark mode', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto('/')
+  await expect(page.getByRole('heading', { name: 'Final prompt' })).toBeVisible()
+  await page.getByLabel('Theme').selectOption('dark')
+  await expect(page.locator('.app-shell')).toHaveCSS('color-scheme', 'dark')
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390)
+})

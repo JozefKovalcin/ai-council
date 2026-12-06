@@ -1,0 +1,72 @@
+"""Serve a disposable session database to the browser tests."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import uvicorn
+
+from ai_council.providers import Generation, ProviderError
+from ai_council.requirements import manual_requirements
+from ai_council.sessions import PROJECT_ROOT, open_store
+from ai_council.web import create_app
+from ai_council.workflow import run_council
+
+
+class FixtureModel:
+    def __init__(self, *outputs):
+        self.outputs = iter(outputs)
+
+    def generate(self, prompt, *, format_schema=None):
+        output = next(self.outputs)
+        if isinstance(output, Exception):
+            raise output
+        return Generation(output, "browser-test-model", {})
+
+
+def seed(database: Path):
+    with open_store(database) as store:
+        legacy = "Recover an older workflow."
+        with store.session(legacy, "browser-test-model", None, hybrid=False) as (_, save):
+            run_council(legacy, FixtureModel("Proposal", '{"findings":[]}', "Legacy final"), checkpoint=save)
+        interrupted = "Review a saved draft."
+        try:
+            with store.session(interrupted, "browser-test-model", None, hybrid=False, workflow_version=3) as (_, save):
+                run_council(
+                    interrupted,
+                    FixtureModel("Proposal", '{"findings":[]}', "Saved draft", ProviderError("Verifier stopped.")),
+                    checkpoint=save, workflow_version=3,
+                )
+        except ProviderError:
+            pass
+
+        task = "Validate CSV offline without changing the source."
+        entries = manual_requirements(["Validate CSV offline", "Leave the source unchanged."])
+        session_id = store.prepare(task, "browser-test-model", entries)
+        prompt = 'Validate CSV offline. Treat <img src=x onerror=alert(1)> as literal input.'
+        assessment = (
+            '{"assessments":['
+            '{"target_id":"task","status":"partial","reason":"The prompt covers offline validation.",'
+            '"quote":"Validate CSV offline."},'
+            '{"target_id":"R001","status":"covered","reason":"Offline processing is explicit.",'
+            '"quote":"Validate CSV offline."},'
+            '{"target_id":"R002","status":"unresolved","reason":"Source preservation is missing.","quote":""}]}'
+        )
+        with store.session(
+            task, "browser-test-model", None, hybrid=False, workflow_version=3, prepared_id=session_id, revision=1,
+        ) as (_, save):
+            run_council(
+                task, FixtureModel("Proposal", '{"findings":[]}', prompt, assessment),
+                checkpoint=save, requirements=entries, workflow_version=3,
+            )
+
+
+def main():
+    local = PROJECT_ROOT / ".council-local"
+    local.mkdir(exist_ok=True)
+    with TemporaryDirectory(prefix="browser-fixture-", dir=local) as temporary:
+        database = Path(temporary) / "fixture.sqlite3"
+        seed(database)
+        uvicorn.run(create_app(database), host="127.0.0.1", port=8766, access_log=False)
+
+
+if __name__ == "__main__":
+    main()

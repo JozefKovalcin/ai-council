@@ -1,6 +1,20 @@
 # AI Council
 
-AI Council is a Windows-first workspace for generating an implementation prompt through independent proposals, cross-examination, and synthesis. The current milestone runs from PowerShell and uses Python's standard library.
+AI Council is a Windows-first workspace for generating implementation prompts through independent proposals, cross-examination, and synthesis. Run the council from PowerShell and review saved results in the local web interface.
+
+## Open session history in a browser
+
+From the project directory, use Python 3.12 or later and Node 20.19+ in the 20.x series or Node 22.12+. These commands build the React client and start the local FastAPI server.
+
+```powershell
+python -m venv .venv
+python -m pip --python .venv install -r requirements-web.txt
+npm --prefix web ci
+npm --prefix web run build
+.\.venv\Scripts\python.exe -m ai_council.web
+```
+
+Open [AI Council on localhost](http://127.0.0.1:8765/). The page lists up to 50 recent sessions and lets you search their tasks, open saved stages, inspect final coverage, and copy the prompt. The viewer reads the same SQLite database as the CLI. Run or resume sessions from PowerShell and select **Refresh** to pick up saved changes. The history viewer expects the current SQLite schema. Use the existing CLI to open and migrate an older AI Council database. Stop the local web server with Ctrl+C.
 
 ## Run the council
 
@@ -82,6 +96,14 @@ The benchmark runs one model and context at a time. Start it with an idle Ollama
 
 ```powershell
 python -m unittest discover -s tests -v
+```
+
+After building the web client, run the web checks from PowerShell with Google Chrome installed.
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests/web -v
+$env:PATH = (Resolve-Path .venv/Scripts).Path + [IO.Path]::PathSeparator + $env:PATH
+npm --prefix web test
 ```
 
 See the [master prompt checklist](docs/REQUIREMENTS.md) and [handoff](docs/HANDOFF.md) for what is complete and where to continue.
