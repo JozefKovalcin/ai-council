@@ -162,7 +162,11 @@ class EvidenceTests(unittest.TestCase):
     def test_existing_v2_draft_preserves_version_history_when_migrating(self):
         with sqlite3.connect(self.database) as conn:
             previous = conn.execute("SELECT * FROM requirement_versions").fetchall()
-            conn.executescript("DROP TABLE verification_events; DROP TABLE file_evidence; PRAGMA user_version=2;")
+            conn.executescript("""
+                DROP TABLE cloud_attempts; DROP TABLE cloud_runs;
+                DROP TABLE verification_events; DROP TABLE file_evidence;
+                PRAGMA user_version=2;
+            """)
         conn.close()
         with open_store(self.database, project_root=self.root) as store:
             self.assertEqual(store.connection.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)

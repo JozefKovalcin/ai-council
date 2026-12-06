@@ -1,4 +1,5 @@
 import argparse
+from functools import partial
 import json
 import sqlite3
 import sys
@@ -33,8 +34,12 @@ def _read_task(value):
 
 def _add_run_metadata(store, result, session_id, revision, entries):
     result["session_id"] = session_id
+    if entries is None and result["mode"] != "hybrid":
+        return
+    saved = store.get(session_id)
+    if saved["cloud_usage"] is not None:
+        result["cloud_usage"] = saved["cloud_usage"]
     if entries is not None:
-        saved = store.get(session_id)
         latest = saved["registry"]["revision"]
         result.update(
             requirements_revision=revision, requirements=entries,
@@ -104,8 +109,13 @@ def main(argv=None):
                      help="Reasoning effort supported by the selected Codex model.")
     run.add_argument("--timeout", type=int, default=120, help="Provider timeout in seconds (default: 120).")
     run.add_argument("--json", action="store_true", help="Print the entire workflow result as JSON.")
-    resume = commands.add_parser("resume", help="Continue a local session from its stored checkpoints.")
+    resume = commands.add_parser("resume", help="Continue a session from its stored checkpoints.")
     resume.add_argument("session_id")
+    resume.add_argument("--allow-cloud", action="store_true", help=(
+        "Authorize sending the original task, approved requirements, and saved model outputs to Codex "
+        "for outstanding stages within the saved cloud budget. Each cloud payload is previewed."
+    ))
+    resume.add_argument("--codex-exe", help="Path to the native Codex executable, if it is not found automatically.")
     resume.add_argument("--timeout", type=int, default=120, help="Provider timeout in seconds (default: 120).")
     resume.add_argument("--json", action="store_true", help="Print all stages and identify reused stages.")
     options = parser.parse_args(argv)
@@ -176,14 +186,24 @@ def main(argv=None):
             print(json.dumps(result, indent=2))
             return 0 if result["complete"] else 1
         if options.command == "resume":
+            if options.codex_exe and not options.allow_cloud:
+                parser.error("--codex-exe requires --allow-cloud")
             with local_workload(), open_store() as store:
                 store.mark_interrupted()
-                with store.resume_local(options.session_id) as (saved, checkpoint):
+                with store.resume(options.session_id, allow_cloud=options.allow_cloud) as (saved, checkpoint):
                     entries = saved["registry"]["entries"] if saved["registry"] is not None else None
                     model = Ollama(saved["local_model"], options.timeout)
+                    cloud = None
+                    if saved["mode"] == "hybrid":
+                        cloud = Codex(
+                            find_codex(options.codex_exe), saved["codex_model"], options.timeout,
+                            saved["cloud_usage"]["codex_effort"],
+                        )
                     result = run_council(
-                        saved["task"], model, checkpoint=checkpoint, requirements=entries,
+                        saved["task"], model, cloud, _preview_cloud if cloud else None,
+                        checkpoint=checkpoint, requirements=entries,
                         completed_steps=saved["steps"],
+                        before_cloud=partial(store.reserve_cloud, options.session_id) if cloud else None,
                     )
                 result["reused_stages"] = [step["stage"] for step in saved["steps"]]
                 _add_run_metadata(store, result, options.session_id, saved["requirements_revision"], entries)
@@ -216,12 +236,13 @@ def main(argv=None):
             local = Ollama(model, options.timeout)
             with store.session(
                 task, model, options.codex_model, hybrid=cloud is not None,
-                prepared_id=options.session_id, revision=options.revision,
+                prepared_id=options.session_id, revision=options.revision, codex_effort=options.codex_effort,
             ) as session:
                 session_id, save = session
                 print(f"Session {session_id}", file=sys.stderr)
                 result = run_council(
                     task, local, cloud, _preview_cloud if cloud else None, checkpoint=save, requirements=entries,
+                    before_cloud=partial(store.reserve_cloud, session_id) if cloud else None,
                 )
             _add_run_metadata(store, result, session_id, options.revision, entries)
         print(json.dumps(result, indent=2) if options.json else _terminal_text(result["final"]))

@@ -6,14 +6,21 @@ from .providers import ProviderError
 
 
 _LOCAL_STAGES = ("ollama_proposal", "cross_examination", "synthesis")
+CLOUD_STAGES = ("codex_proposal", "synthesis")
 
 
-def completed_local_stages(checkpoints):
-    if len(checkpoints) >= len(_LOCAL_STAGES):
+def stage_order(hybrid):
+    return (_LOCAL_STAGES[0], CLOUD_STAGES[0], *_LOCAL_STAGES[1:]) if hybrid else _LOCAL_STAGES
+
+
+def completed_stage_text(checkpoints, hybrid):
+    order = stage_order(hybrid)
+    if len(checkpoints) >= len(order):
         raise ValueError("The workflow checkpoint sequence is already complete or invalid.")
-    for stage, checkpoint in zip(_LOCAL_STAGES, checkpoints):
+    for stage, checkpoint in zip(order, checkpoints):
+        provider = "codex" if hybrid and stage in CLOUD_STAGES else "ollama"
         if (
-            not isinstance(checkpoint, dict) or checkpoint.get("stage") != stage or checkpoint.get("provider") != "ollama"
+            not isinstance(checkpoint, dict) or checkpoint.get("stage") != stage or checkpoint.get("provider") != provider
             or not isinstance(checkpoint.get("text"), str) or not checkpoint["text"].strip()
         ):
             raise ValueError("The stored checkpoint sequence is out of order or incomplete.")
@@ -26,14 +33,14 @@ def validate_task(task):
 
 
 def run_council(task, local, cloud=None, preview_cloud=None, *, checkpoint=None, requirements=None,
-                completed_steps=()):
+                completed_steps=(), before_cloud=None):
     validate_task(task)
     if cloud is not None and preview_cloud is None:
         raise ValueError("Hybrid runs require a cloud payload preview.")
-    if cloud is not None and completed_steps:
-        raise ValueError("Hybrid runs cannot reuse checkpoints yet.")
+    if cloud is not None and (completed_steps or checkpoint is not None) and before_cloud is None:
+        raise ValueError("Persisted hybrid runs require a cloud attempt ledger.")
 
-    saved = completed_local_stages(completed_steps)
+    saved = completed_stage_text(completed_steps, hybrid=cloud is not None)
     steps = list(completed_steps)
     intake = {"task": task}
     if requirements is not None:
@@ -61,6 +68,8 @@ def run_council(task, local, cloud=None, preview_cloud=None, *, checkpoint=None,
         }, ensure_ascii=False)
         if use_cloud:
             preview_cloud(prompt)
+            if before_cloud is not None:
+                before_cloud(stage)
         started = monotonic()
         try:
             response = (cloud if use_cloud else local).generate(prompt)

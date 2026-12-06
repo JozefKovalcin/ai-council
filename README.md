@@ -59,7 +59,9 @@ python -m ai_council show <session-id>
 python -m ai_council resume <session-id> --json
 ```
 
-Use `resume` for a failed, cancelled, or interrupted local session. It reuses the saved model, completed stages, and approved requirements revision. JSON lists the reused stage IDs. An edited requirements revision requires a new reviewed run. Hybrid resumption still requires cloud-attempt tracking.
+Use `resume` for a failed, cancelled, or interrupted session. It reuses completed stages, the saved Ollama model, and the approved requirements revision. JSON lists reused stages. An edited requirements revision requires a new reviewed run.
+
+For a hybrid session, add `--allow-cloud` again. The app preserves any explicit Codex model and reasoning effort and previews the remaining payloads. The session tracks up to two Codex dispatch attempts in SQLite. An attempt that has no saved checkpoint has an uncertain outcome. Start a newly authorized run in that case, or if the session predates cloud attempt tracking. `show` includes the recorded attempts and remaining budget.
 
 ## Benchmark local models
 

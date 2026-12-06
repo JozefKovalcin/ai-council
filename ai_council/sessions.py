@@ -7,12 +7,12 @@ from uuid import uuid4
 from .evidence import EvidenceRegistry
 from .providers import ProviderError
 from .requirements import revise_entries
-from .workflow import completed_local_stages
+from .workflow import CLOUD_STAGES, completed_stage_text, stage_order
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DATABASE = PROJECT_ROOT / ".council-local" / "council.sqlite3"
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 _V1_COLUMNS = {
     "sessions": ("id", "task", "mode", "local_model", "codex_model", "status", "error", "created_at"),
     "steps": ("session_id", "stage", "data"),
@@ -21,6 +21,13 @@ _V2_COLUMNS = {
     **_V1_COLUMNS,
     "sessions": (*_V1_COLUMNS["sessions"], "requirements_revision"),
     "requirement_versions": ("session_id", "revision", "entries", "created_at"),
+}
+_V3_COLUMNS = {
+    **_V2_COLUMNS,
+    "file_evidence": ("id", "session_id", "revision", "requirement_id", "path", "start_line", "end_line", "sha256"),
+    "verification_events": (
+        "id", "session_id", "revision", "requirement_id", "status", "evidence_refs", "note", "created_at",
+    ),
 }
 
 
@@ -114,7 +121,25 @@ def open_store(path: Path = DATABASE, *, project_root: Path = PROJECT_ROOT):
                             FOREIGN KEY (session_id, revision) REFERENCES requirement_versions(session_id, revision)
                         )
                     """)
-                    connection.execute("PRAGMA user_version=3")
+                    version = 3
+                if version == 3:
+                    _check_schema(connection, _V3_COLUMNS)
+                    connection.execute("""
+                        CREATE TABLE cloud_runs (
+                            session_id TEXT NOT NULL PRIMARY KEY REFERENCES sessions(id),
+                            codex_effort TEXT,
+                            max_calls INTEGER NOT NULL CHECK (max_calls >= 0)
+                        )
+                    """)
+                    connection.execute("""
+                        CREATE TABLE cloud_attempts (
+                            session_id TEXT NOT NULL REFERENCES cloud_runs(session_id),
+                            stage TEXT NOT NULL,
+                            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                            PRIMARY KEY (session_id, stage)
+                        )
+                    """)
+                    connection.execute("PRAGMA user_version=4")
                 elif version != SCHEMA_VERSION:
                     raise ValueError(f"Unsupported AI Council database schema {version}.")
         yield SessionStore(connection, project_root)
@@ -127,7 +152,7 @@ class SessionStore:
 
     @contextmanager
     def session(self, task: str, local_model: str, codex_model: str | None, *, hybrid: bool,
-                prepared_id: str | None = None, revision: int | None = None):
+                prepared_id: str | None = None, revision: int | None = None, codex_effort: str | None = None):
         session_id = prepared_id if prepared_id is not None else uuid4().hex
         mode = "hybrid" if hybrid else "local"
         with self.connection:
@@ -146,26 +171,73 @@ class SessionStore:
                 """, (mode, local_model, codex_model, revision, session_id, task, revision, session_id))
                 if updated.rowcount != 1:
                     raise ValueError("The session is not a draft at that revision. Review the current intake.")
+            if hybrid:
+                self.connection.execute(
+                    "INSERT INTO cloud_runs(session_id, codex_effort, max_calls) VALUES (?,?,?)",
+                    (session_id, codex_effort, len(CLOUD_STAGES)),
+                )
         with self._active_session(session_id) as checkpoint:
             yield session_id, checkpoint
 
     @contextmanager
-    def resume_local(self, session_id: str):
+    def resume(self, session_id: str, *, allow_cloud=False):
         with self.connection:
             self.connection.execute("BEGIN IMMEDIATE")
             saved = self._snapshot(session_id)
             if saved is None:
                 raise ValueError("Session not found.")
-            if saved["mode"] != "local":
-                raise ValueError("Hybrid sessions cannot be resumed until cloud attempts are tracked.")
+            hybrid = saved["mode"] == "hybrid"
+            if hybrid and not allow_cloud:
+                raise ValueError("Hybrid resumption requires fresh --allow-cloud authorization.")
+            if not hybrid and saved["mode"] != "local":
+                raise ValueError("Unknown council session mode.")
             if saved["status"] not in ("failed", "cancelled", "interrupted"):
                 raise ValueError("The session status must be failed, cancelled, or interrupted to resume.")
             if saved["requirements_revision"] != (saved["registry"] or {}).get("revision"):
                 raise ValueError("The requirements revision changed. Start a newly reviewed run.")
-            completed_local_stages(saved["steps"])
+            completed = completed_stage_text(saved["steps"], hybrid)
+            if hybrid:
+                self._check_cloud_progress(saved["cloud_usage"], completed)
             self.connection.execute("UPDATE sessions SET status='running', error=NULL WHERE id=?", (session_id,))
         with self._active_session(session_id) as checkpoint:
             yield saved, checkpoint
+
+    def _cloud_usage(self, session_id):
+        policy = self.connection.execute(
+            "SELECT codex_effort, max_calls FROM cloud_runs WHERE session_id=?", (session_id,),
+        ).fetchone()
+        if policy is None:
+            return None
+        attempted = [row["stage"] for row in self.connection.execute(
+            "SELECT stage FROM cloud_attempts WHERE session_id=? ORDER BY rowid", (session_id,),
+        )]
+        return {
+            "codex_effort": policy["codex_effort"], "attempted_stages": attempted,
+            "limit": policy["max_calls"], "remaining": policy["max_calls"] - len(attempted),
+        }
+
+    def _check_cloud_progress(self, usage, completed):
+        if usage is None:
+            raise ValueError("This hybrid session has no cloud usage ledger.")
+        expected = [stage for stage in CLOUD_STAGES if stage in completed]
+        if any(stage not in expected for stage in usage["attempted_stages"]):
+            raise ValueError("A cloud attempt was recorded without a checkpoint. Start a newly authorized run.")
+        if usage["attempted_stages"] != expected or len(CLOUD_STAGES) - len(expected) > usage["remaining"]:
+            raise ValueError("The cloud checkpoints and usage ledger do not agree.")
+
+    def reserve_cloud(self, session_id, stage):
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            saved = self._snapshot(session_id)
+            if saved is None or saved["status"] != "running" or saved["mode"] != "hybrid":
+                raise ValueError("Cloud attempts require an active hybrid session.")
+            completed = completed_stage_text(saved["steps"], hybrid=True)
+            self._check_cloud_progress(saved["cloud_usage"], completed)
+            if stage not in CLOUD_STAGES or stage != stage_order(True)[len(completed)]:
+                raise ValueError("The requested cloud stage is out of order.")
+            self.connection.execute(
+                "INSERT INTO cloud_attempts(session_id, stage) VALUES (?,?)", (session_id, stage),
+            )
 
     @contextmanager
     def _active_session(self, session_id: str):
@@ -217,6 +289,17 @@ class SessionStore:
 
     def _checkpoint(self, session_id: str, step: dict):
         with self.connection:
+            state = self.connection.execute(
+                "SELECT mode, status FROM sessions WHERE id=?", (session_id,),
+            ).fetchone()
+            if state is None or state["status"] != "running":
+                raise ValueError("Checkpoints require an active session.")
+            if step.get("provider") == "codex" or (state["mode"] == "hybrid" and step["stage"] in CLOUD_STAGES):
+                reserved = self.connection.execute(
+                    "SELECT 1 FROM cloud_attempts WHERE session_id=? AND stage=?", (session_id, step["stage"]),
+                ).fetchone()
+                if reserved is None or step.get("provider") != "codex":
+                    raise ValueError("A cloud checkpoint requires a matching recorded cloud attempt.")
             self.connection.execute(
                 "INSERT INTO steps(session_id, stage, data) VALUES (?, ?, ?)",
                 (session_id, step["stage"], json.dumps(step)),
@@ -268,6 +351,7 @@ class SessionStore:
         ).get("revision")
         return {
             **dict(row), "steps": steps, "final": final, "registry": registry,
+            "cloud_usage": self._cloud_usage(session_id),
             "requirement_history": history,
             "stale_stages": [step["stage"] for step in steps] if stale else [],
         }
