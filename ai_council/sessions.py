@@ -7,6 +7,7 @@ from uuid import uuid4
 from .evidence import EvidenceRegistry
 from .providers import ProviderError
 from .requirements import revise_entries
+from .workflow import completed_local_stages
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -145,8 +146,31 @@ class SessionStore:
                 """, (mode, local_model, codex_model, revision, session_id, task, revision, session_id))
                 if updated.rowcount != 1:
                     raise ValueError("The session is not a draft at that revision. Review the current intake.")
+        with self._active_session(session_id) as checkpoint:
+            yield session_id, checkpoint
+
+    @contextmanager
+    def resume_local(self, session_id: str):
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            saved = self._snapshot(session_id)
+            if saved is None:
+                raise ValueError("Session not found.")
+            if saved["mode"] != "local":
+                raise ValueError("Hybrid sessions cannot be resumed until cloud attempts are tracked.")
+            if saved["status"] not in ("failed", "cancelled", "interrupted"):
+                raise ValueError("The session status must be failed, cancelled, or interrupted to resume.")
+            if saved["requirements_revision"] != (saved["registry"] or {}).get("revision"):
+                raise ValueError("The requirements revision changed. Start a newly reviewed run.")
+            completed_local_stages(saved["steps"])
+            self.connection.execute("UPDATE sessions SET status='running', error=NULL WHERE id=?", (session_id,))
+        with self._active_session(session_id) as checkpoint:
+            yield saved, checkpoint
+
+    @contextmanager
+    def _active_session(self, session_id: str):
         try:
-            yield session_id, lambda step: self._checkpoint(session_id, step)
+            yield lambda step: self._checkpoint(session_id, step)
         except BaseException as error:
             with suppress(sqlite3.Error):
                 if isinstance(error, KeyboardInterrupt):
@@ -215,26 +239,33 @@ class SessionStore:
     def get(self, session_id: str) -> dict | None:
         with self.connection:
             self.connection.execute("BEGIN")
-            row = self.connection.execute("SELECT * FROM sessions WHERE id=?", (session_id,)).fetchone()
-            if row is None:
-                return None
-            steps = [
-                json.loads(step["data"])
-                for step in self.connection.execute(
-                    "SELECT data FROM steps WHERE session_id=? ORDER BY rowid", (session_id,)
-                )
-            ]
-            history = [
-                {"revision": version["revision"], "created_at": version["created_at"],
-                 "entries": json.loads(version["entries"])}
-                for version in self.connection.execute(
-                    "SELECT revision, entries, created_at FROM requirement_versions "
-                    "WHERE session_id=? ORDER BY revision", (session_id,),
-                )
-            ]
+            return self._snapshot(session_id)
+
+    def _snapshot(self, session_id: str) -> dict | None:
+        row = self.connection.execute("SELECT * FROM sessions WHERE id=?", (session_id,)).fetchone()
+        if row is None:
+            return None
+        steps = []
+        for record in self.connection.execute(
+            "SELECT stage, data FROM steps WHERE session_id=? ORDER BY rowid", (session_id,),
+        ):
+            step = json.loads(record["data"])
+            if not isinstance(step, dict) or step.get("stage") != record["stage"]:
+                raise ValueError("The stored checkpoint does not match its stage key.")
+            steps.append(step)
+        history = [
+            {"revision": version["revision"], "created_at": version["created_at"],
+             "entries": json.loads(version["entries"])}
+            for version in self.connection.execute(
+                "SELECT revision, entries, created_at FROM requirement_versions "
+                "WHERE session_id=? ORDER BY revision", (session_id,),
+            )
+        ]
         final = steps[-1]["text"] if row["status"] == "complete" else None
         registry = history[-1] if history else None
-        stale = registry is not None and row["requirements_revision"] not in (None, registry["revision"])
+        stale = row["requirements_revision"] is not None and row["requirements_revision"] != (
+            registry or {}
+        ).get("revision")
         return {
             **dict(row), "steps": steps, "final": final, "registry": registry,
             "requirement_history": history,

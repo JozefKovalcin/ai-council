@@ -1,9 +1,11 @@
 from contextlib import contextmanager
 import os
-from pathlib import Path
-from tempfile import gettempdir
 
 from .providers import ProviderError
+from .sessions import DATABASE
+
+
+LOCK_PATH = DATABASE.with_suffix(".lock")
 
 
 class WorkloadBusy(ProviderError):
@@ -12,8 +14,8 @@ class WorkloadBusy(ProviderError):
 
 @contextmanager
 def local_workload():
-    lock_path = Path(gettempdir()) / "ai-council-ollama.lock"
-    with lock_path.open("a+b") as lock:
+    LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with LOCK_PATH.open("a+b") as lock:
         lock.seek(0)
         try:
             if os.name == "nt":

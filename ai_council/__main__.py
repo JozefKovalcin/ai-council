@@ -31,6 +31,19 @@ def _read_task(value):
     return task
 
 
+def _add_run_metadata(store, result, session_id, revision, entries):
+    result["session_id"] = session_id
+    if entries is not None:
+        saved = store.get(session_id)
+        latest = saved["registry"]["revision"]
+        result.update(
+            requirements_revision=revision, requirements=entries,
+            latest_requirements_revision=latest, stale_stages=saved["stale_stages"],
+        )
+        if saved["stale_stages"]:
+            print(f"Result used revision {revision}. Requirements are now at revision {latest}.", file=sys.stderr)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Run a local or hybrid prompt-engineering council.")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -91,6 +104,10 @@ def main(argv=None):
                      help="Reasoning effort supported by the selected Codex model.")
     run.add_argument("--timeout", type=int, default=120, help="Provider timeout in seconds (default: 120).")
     run.add_argument("--json", action="store_true", help="Print the entire workflow result as JSON.")
+    resume = commands.add_parser("resume", help="Continue a local session from its stored checkpoints.")
+    resume.add_argument("session_id")
+    resume.add_argument("--timeout", type=int, default=120, help="Provider timeout in seconds (default: 120).")
+    resume.add_argument("--json", action="store_true", help="Print all stages and identify reused stages.")
     options = parser.parse_args(argv)
     try:
         if options.command == "models":
@@ -158,6 +175,20 @@ def main(argv=None):
                                    vram_capacity_bytes=options.vram_capacity_bytes)
             print(json.dumps(result, indent=2))
             return 0 if result["complete"] else 1
+        if options.command == "resume":
+            with local_workload(), open_store() as store:
+                store.mark_interrupted()
+                with store.resume_local(options.session_id) as (saved, checkpoint):
+                    entries = saved["registry"]["entries"] if saved["registry"] is not None else None
+                    model = Ollama(saved["local_model"], options.timeout)
+                    result = run_council(
+                        saved["task"], model, checkpoint=checkpoint, requirements=entries,
+                        completed_steps=saved["steps"],
+                    )
+                result["reused_stages"] = [step["stage"] for step in saved["steps"]]
+                _add_run_metadata(store, result, options.session_id, saved["requirements_revision"], entries)
+            print(json.dumps(result, indent=2) if options.json else _terminal_text(result["final"]))
+            return 0
         if (options.codex_exe or options.codex_model or options.codex_effort) and not options.allow_cloud:
             parser.error("Codex options require --allow-cloud")
         if options.session_id is None:
@@ -192,19 +223,7 @@ def main(argv=None):
                 result = run_council(
                     task, local, cloud, _preview_cloud if cloud else None, checkpoint=save, requirements=entries,
                 )
-            result["session_id"] = session_id
-            if entries is not None:
-                saved = store.get(session_id)
-                latest_revision = saved["registry"]["revision"]
-                result.update(
-                    requirements_revision=options.revision, requirements=entries,
-                    latest_requirements_revision=latest_revision, stale_stages=saved["stale_stages"],
-                )
-                if saved["stale_stages"]:
-                    print(
-                        f"Result used revision {options.revision}. Requirements are now at revision {latest_revision}.",
-                        file=sys.stderr,
-                    )
+            _add_run_metadata(store, result, session_id, options.revision, entries)
         print(json.dumps(result, indent=2) if options.json else _terminal_text(result["final"]))
         return 0
     except (ProviderError, ValueError) as error:

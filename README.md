@@ -51,12 +51,15 @@ Use `--codex-exe` to locate the native executable if necessary. Codex runs in a 
 
 ## Find a saved session
 
-The CLI stores task text, completed stages, results, and usage in the local SQLite database at `.council-local/council.sqlite3`. Both workflow modes save each completed stage. Protect the database as you would the original inputs. An interrupted workflow can be inspected with `show`. Stage re-execution is pending.
+The CLI stores task text, completed stages, results, and usage in the local SQLite database at `.council-local/council.sqlite3`. Both workflow modes save each completed stage. Protect the database as you would the original inputs.
 
 ```powershell
 python -m ai_council history
 python -m ai_council show <session-id>
+python -m ai_council resume <session-id> --json
 ```
+
+Use `resume` for a failed, cancelled, or interrupted local session. It reuses the saved model, completed stages, and approved requirements revision. JSON lists the reused stage IDs. An edited requirements revision requires a new reviewed run. Hybrid resumption still requires cloud-attempt tracking.
 
 ## Benchmark local models
 

@@ -5,17 +5,36 @@ from time import monotonic
 from .providers import ProviderError
 
 
+_LOCAL_STAGES = ("ollama_proposal", "cross_examination", "synthesis")
+
+
+def completed_local_stages(checkpoints):
+    if len(checkpoints) >= len(_LOCAL_STAGES):
+        raise ValueError("The workflow checkpoint sequence is already complete or invalid.")
+    for stage, checkpoint in zip(_LOCAL_STAGES, checkpoints):
+        if (
+            not isinstance(checkpoint, dict) or checkpoint.get("stage") != stage or checkpoint.get("provider") != "ollama"
+            or not isinstance(checkpoint.get("text"), str) or not checkpoint["text"].strip()
+        ):
+            raise ValueError("The stored checkpoint sequence is out of order or incomplete.")
+    return {checkpoint["stage"]: checkpoint["text"] for checkpoint in checkpoints}
+
+
 def validate_task(task):
     if not task.strip() or len(task.encode("utf-8")) > 3000:
         raise ValueError("Provide a nonempty task of at most 3,000 UTF-8 bytes.")
 
 
-def run_council(task, local, cloud=None, preview_cloud=None, *, checkpoint=None, requirements=None):
+def run_council(task, local, cloud=None, preview_cloud=None, *, checkpoint=None, requirements=None,
+                completed_steps=()):
     validate_task(task)
     if cloud is not None and preview_cloud is None:
         raise ValueError("Hybrid runs require a cloud payload preview.")
+    if cloud is not None and completed_steps:
+        raise ValueError("Hybrid runs cannot reuse checkpoints yet.")
 
-    steps = []
+    saved = completed_local_stages(completed_steps)
+    steps = list(completed_steps)
     intake = {"task": task}
     if requirements is not None:
         intake["requirements"] = [
@@ -24,6 +43,8 @@ def run_council(task, local, cloud=None, preview_cloud=None, *, checkpoint=None,
         ]
 
     def run(stage, instructions, inputs, use_cloud=False):
+        if stage in saved:
+            return saved[stage]
         if requirements is not None:
             instructions += (
                 " Use the approved requirement interpretations when they clarify or correct the original task. "
