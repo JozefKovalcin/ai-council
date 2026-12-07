@@ -1,4 +1,4 @@
-from contextlib import closing, contextmanager, suppress
+from contextlib import closing, contextmanager
 import json
 from pathlib import Path
 import sqlite3
@@ -45,6 +45,10 @@ _V5_COLUMNS = {**_V4_COLUMNS, "sessions": (*_V4_COLUMNS["sessions"], "workflow_v
 
 class SessionCancelled(Exception):
     """Stop the active session at a safe boundary."""
+
+
+class SessionStateWriteError(sqlite3.OperationalError):
+    """The terminal status could not be committed."""
 
 
 def _check_schema(connection, expected):
@@ -286,12 +290,19 @@ class SessionStore:
         try:
             yield lambda step: self._checkpoint(session_id, step)
         except BaseException as error:
-            with suppress(sqlite3.Error):
-                if isinstance(error, (KeyboardInterrupt, SessionCancelled)):
-                    self._set_terminal_state(session_id, "cancelled", None)
-                else:
-                    detail = str(error) if isinstance(error, ProviderError) else "Council execution failed."
-                    self._set_terminal_state(session_id, "failed", detail)
+            cancelled = isinstance(error, (KeyboardInterrupt, SessionCancelled))
+            status = "cancelled" if cancelled else "failed"
+            detail = None if cancelled else (
+                str(error) if isinstance(error, ProviderError) else "Council execution failed."
+            )
+            for attempt in range(2):
+                try:
+                    self._set_terminal_state(session_id, status, detail)
+                    break
+                except sqlite3.Error as write_error:
+                    code = getattr(write_error, "sqlite_errorcode", 0) & 0xFF
+                    if attempt or code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                        raise SessionStateWriteError("Could not record the session outcome.") from None
             raise
 
     def prepare(self, task: str, local_model: str, entries: list[dict]) -> str:

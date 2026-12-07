@@ -24,7 +24,7 @@ class FixtureModel:
         return Generation(output, "browser-test-model", {})
 
 
-def fixture_ollama(model="", *, timeout=120, context=8192):
+def fixture_ollama(model="", *, timeout=120, context=8192, check_cancelled=None):
     class LocalFixture(FixtureModel):
         def models(self):
             return [{"name": "browser-test-model"}]

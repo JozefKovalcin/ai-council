@@ -19,6 +19,7 @@ const providers: Record<string, string> = { ollama: 'Ollama', codex: 'Codex', sy
 const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' })
 const duration = new Intl.NumberFormat(undefined, { maximumFractionDigits: 3 })
 const isRunning = (item: SessionDetail) => item.status === 'running'
+const detailStatus = (item: SessionDetail) => item.recovery_required ? 'recovery needed' : item.status
 
 function taskTitle(task: string) {
   const line = task.trim().split(/\r?\n/, 1)[0]
@@ -115,17 +116,18 @@ function SessionView({ item }: { item: SessionDetail }) {
   return (
     <>
       <header className="detail-heading">
-        <div className="detail-meta"><span>{item.mode === 'hybrid' ? 'Hybrid run' : 'Local run'}</span><Status value={item.status} /><span>{sessionDate(item.created_at)}</span></div>
+        <div className="detail-meta"><span>{item.mode === 'hybrid' ? 'Hybrid run' : 'Local run'}</span><Status value={detailStatus(item)} /><span>{sessionDate(item.created_at)}</span></div>
         <h2>{title}</h2>
         <p className="model-line">{[item.local_model, item.codex_model].filter(Boolean).join(' + ')}</p>
         {title !== item.task.trim() && (
           <details className="task-details"><summary>Original task</summary><p className="plain-text">{item.task}</p></details>
         )}
       </header>
-      {item.status === 'running' && (item.live
+      {isRunning(item) && !item.recovery_required && (item.live
         ? <LiveProgress id={item.id} stages={stages} />
         : <p className="run-progress" role="status">Session in progress. Saved stages update automatically.</p>)}
-      {item.mode === 'local' && item.stale_stages.length === 0 && ['failed', 'interrupted', 'cancelled'].includes(item.status) && (
+      {item.recovery_required && <p className="coverage-note stale" role="alert">The previous browser run stopped before its final status could be saved.</p>}
+      {item.mode === 'local' && item.stale_stages.length === 0 && (item.recovery_required || ['failed', 'interrupted', 'cancelled'].includes(item.status)) && (
         <p className="coverage-note stale">To continue from saved stages, run <code>python -m ai_council resume {item.id}</code> from PowerShell.</p>
       )}
       {item.stale_stages.length > 0 && <p className="coverage-note stale">Requirements changed after this run. Saved results reflect the earlier revision.</p>}
@@ -200,7 +202,7 @@ function App() {
                   <li key={row.id}>
                     <a className="session-link" href={`#session/${row.id}`} aria-current={row.id === id ? 'location' : undefined} onClick={focusDetail}>
                       <strong>{taskTitle(row.task)}</strong>
-                      <span className="session-meta"><span>{row.mode === 'hybrid' ? 'Hybrid' : 'Local'}</span><Status value={active?.id === row.id ? active.status : row.status} /></span>
+                      <span className="session-meta"><span>{row.mode === 'hybrid' ? 'Hybrid' : 'Local'}</span><Status value={active?.id === row.id ? detailStatus(active) : row.status} /></span>
                       <span className="saved-at">{sessionDate(row.created_at)}</span>
                     </a>
                   </li>

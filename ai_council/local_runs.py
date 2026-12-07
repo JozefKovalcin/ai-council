@@ -5,7 +5,7 @@ from threading import Event, Lock, Thread
 from time import monotonic
 
 from .providers import MAX_GENERATION_BYTES, ProviderError
-from .sessions import SessionCancelled, open_history, open_store
+from .sessions import SessionCancelled, SessionStateWriteError, open_history, open_store
 from .workflow import LATEST_WORKFLOW, run_council, stage_order
 from .workload import WorkloadBusy, local_workload
 
@@ -48,6 +48,10 @@ class LiveRun:
         if self.cancelling:
             raise SessionCancelled()
 
+    def check_cancelled(self):
+        with self.lock:
+            self._check_cancelled()
+
     def begin(self, stage):
         with self.lock:
             self._check_cancelled()
@@ -84,10 +88,15 @@ class LocalRuns:
         self.stopping = Event()
         self._active_lock = Lock()
         self._active = None
+        self._recovery_needed = None
 
     def active(self, session_id):
         with self._active_lock:
             return self._active if self._active is not None and self._active.id == session_id else None
+
+    def needs_recovery(self, session_id):
+        with self._active_lock:
+            return self._recovery_needed == session_id
 
     def models(self):
         return sorted({model["name"] for model in self.ollama(timeout=5).models()})
@@ -133,6 +142,7 @@ class LocalRuns:
 
     def _run(self, ready, task, model, context):
         startup_error = None
+        live = None
         try:
             with local_workload(self.lock_path):
                 if model not in self.models():
@@ -158,7 +168,7 @@ class LocalRuns:
                             if self.stopping.is_set():
                                 raise SessionCancelled()
                             run_council(
-                                task, self.ollama(model, context=context),
+                                task, self.ollama(model, context=context, check_cancelled=live.check_cancelled),
                                 checkpoint=save_at_boundary, workflow_version=LATEST_WORKFLOW,
                                 on_stage=live.begin, on_text=live.append,
                             )
@@ -167,6 +177,13 @@ class LocalRuns:
                             raise
         except SessionCancelled:
             pass
+        except SessionStateWriteError as error:
+            if not ready.done():
+                startup_error = error
+            if live is not None:
+                with self._active_lock:
+                    self._recovery_needed = live.id
+            log.warning("Could not save the local session's terminal status.")
         except Exception as error:
             if not ready.done():
                 startup_error = error

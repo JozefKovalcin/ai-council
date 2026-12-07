@@ -57,7 +57,7 @@ npm --prefix web run build
 
 Open **`http://127.0.0.1:8765/`** in your browser:
 - Select **New session**, enter a task (up to 3,000 UTF-8 bytes), choose an installed Ollama model and context window (`8,192` or `16,384` tokens), and click **Start local council**.
-- Watch live stage progress and provisional streamed output, or click **Cancel session** to stop cleanly while preserving earlier checkpoints.
+- Watch live stage progress and provisional streamed output. **Cancel session** stops the current browser run at the next provider packet or request boundary and preserves earlier checkpoints. If Ollama is silent, its request timeout bounds the wait.
 - Browse the 50 most recent sessions, search tasks, inspect individual stage checkpoints and final coverage assessments, or copy the synthesized implementation prompt.
 
 ---
@@ -133,13 +133,13 @@ python -m ai_council benchmark --model 'gemma4:12b' --model 'qwen3.5:9b'
 ## Testing & Verification
 
 ```powershell
-# 1. Core CLI & SQLite state-machine unit suite (stdlib only, 91 tests)
+# 1. Core CLI & SQLite state-machine unit suite (stdlib only)
 python -m unittest discover -s tests -v
 
-# 2. FastAPI & SSE cancellation suite (16 tests)
+# 2. FastAPI & SSE cancellation suite
 .\.venv\Scripts\python.exe -m unittest discover -s tests/web -v
 
-# 3. Frontend TypeScript check, Vite build & Chrome Playwright E2E suite (5 scenarios)
+# 3. Frontend TypeScript check, Vite build & Chrome Playwright E2E suite
 npm --prefix web run build
 $env:NO_PROXY = "127.0.0.1,localhost"
 $env:PATH = (Resolve-Path .venv/Scripts).Path + [IO.Path]::PathSeparator + $env:PATH

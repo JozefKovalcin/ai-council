@@ -65,6 +65,7 @@ class SessionDetail(SessionSummary):
     stale_stages: list[str]
     final_verification: FinalCoverage | None = None
     live: bool = False
+    recovery_required: bool = False
 
 
 class LocalRunInput(BaseModel):
@@ -178,8 +179,11 @@ def create_app(database: Path = DATABASE, *, web_build: Path = WEB_BUILD, ollama
             session = store.get(session_id) if store is not None else None
             if session is None:
                 raise HTTPException(404, "Session not found.")
+            running = session["status"] == "running"
+            recovery_required = running and local.needs_recovery(session_id)
             return SessionDetail.model_validate({
-                **session, "live": session["status"] == "running" and local.active(session_id) is not None,
+                **session, "live": running and not recovery_required and local.active(session_id) is not None,
+                "recovery_required": recovery_required,
             })
 
     @app.get(

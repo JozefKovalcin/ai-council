@@ -6,13 +6,15 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from time import monotonic, sleep
 import unittest
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from ai_council.local_runs import LocalRuns
+from ai_council.local_runs import LiveRun, LocalRuns
 from ai_council.providers import Generation, ProviderError
-from ai_council.sessions import open_store
+from ai_council.sessions import SessionStore, open_store
 from ai_council.web import create_app
+from ai_council.workflow import run_council
 from ai_council.workload import local_workload
 
 
@@ -202,6 +204,10 @@ class RunApiTests(unittest.TestCase):
         try:
             self.assertTrue(self.client_factory.review_started.wait(2))
             self.assertTrue(self.client.get(location).json()["live"])
+            other_stream = self.client.get("/api/sessions/" + "f" * 32 + "/events")
+            self.assertIn("event: finished", other_stream.text)
+            self.assertNotIn("event: progress", other_stream.text)
+            self.assertEqual(self.client.get(location + "/events", headers={"Sec-Fetch-Site": "cross-site"}).status_code, 403)
             headers = {"Origin": ORIGIN}
             self.assertEqual(self.client.post(location + "/cancel").status_code, 403)
             self.assertEqual(self.client.post(location + "/cancel", headers={"Origin": "http://localhost:8765"}).status_code, 403)
@@ -232,3 +238,89 @@ class RunApiTests(unittest.TestCase):
         outcome = self.wait_for_terminal(location)
         self.assertEqual(outcome["status"], "cancelled")
         self.assertEqual(outcome["steps"], [])
+
+    def test_final_checkpoint_wins_a_concurrent_cancel_request(self):
+        live = LiveRun("fixture")
+        writing = Event()
+        finish = Event()
+        cancelling = Event()
+
+        def save(_step):
+            writing.set()
+            self.assertTrue(finish.wait(2))
+
+        def cancel():
+            cancelling.set()
+            return live.cancel()
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            checkpoint = workers.submit(live.checkpoint, save, {"stage": "final_verification"})
+            try:
+                self.assertTrue(writing.wait(2))
+                request = workers.submit(cancel)
+                self.assertTrue(cancelling.wait(2))
+            finally:
+                finish.set()
+            checkpoint.result(timeout=2)
+            self.assertFalse(request.result(timeout=2))
+
+    def test_live_snapshot_limits_prose_and_withholds_structured_json(self):
+        live = LiveRun("fixture")
+        live.begin("ollama_proposal")
+        live.append("ollama_proposal", "🧪" * 2001)
+        self.assertEqual(live.snapshot()["text"], "🧪" * 2000)
+        live.begin("cross_examination")
+        live.append("cross_examination", '{"private":"unvalidated"}')
+        self.assertEqual(live.snapshot()["text"], "")
+
+    def test_cancel_retries_a_busy_terminal_write(self):
+        terminal_write = SessionStore._set_terminal_state
+        writes = []
+
+        def lock_once(store, session_id, status, detail):
+            writes.append(status)
+            if len(writes) == 1:
+                error = sqlite3.OperationalError("database is locked")
+                error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+                raise error
+            terminal_write(store, session_id, status, detail)
+
+        with patch.object(SessionStore, "_set_terminal_state", lock_once):
+            location = self.start().headers["location"]
+            try:
+                self.assertTrue(self.client_factory.started.wait(2))
+                self.assertEqual(self.client.post(location + "/cancel", headers={"Origin": ORIGIN}).status_code, 202)
+            finally:
+                self.client_factory.release.set()
+            self.assertEqual(self.wait_for_terminal(location)["status"], "cancelled")
+        self.assertEqual(writes, ["cancelled", "cancelled"])
+
+    def test_failed_terminal_write_reports_recovery_and_cli_resume_reconciles(self):
+        with (
+            patch.object(SessionStore, "_set_terminal_state", side_effect=sqlite3.OperationalError("Private path")),
+            self.assertLogs("ai_council.local_runs", level="WARNING") as logged,
+        ):
+            location = self.start().headers["location"]
+            try:
+                self.assertTrue(self.client_factory.started.wait(2))
+                self.assertEqual(self.client.post(location + "/cancel", headers={"Origin": ORIGIN}).status_code, 202)
+            finally:
+                self.client_factory.release.set()
+            deadline = monotonic() + 5
+            while monotonic() < deadline:
+                detail = self.client.get(location).json()
+                if detail["recovery_required"]:
+                    break
+                sleep(0.02)
+            self.assertTrue(detail["recovery_required"])
+            self.assertFalse(detail["live"])
+        self.assertNotIn("Private path", str(logged.output))
+        model = FixtureOllama()
+        model.release.set()
+        with local_workload(self.database.with_suffix(".lock")), open_store(self.database) as store:
+            store.mark_interrupted()
+            with store.resume(location.rsplit("/", 1)[-1]) as (saved, checkpoint):
+                run_council(TASK, model, checkpoint=checkpoint, workflow_version=saved["workflow_version"])
+        completed = self.client.get(location).json()
+        self.assertEqual(completed["status"], "complete")
+        self.assertFalse(completed["recovery_required"])

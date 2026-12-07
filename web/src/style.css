@@ -97,7 +97,7 @@
 .saved-at { display: block; color: var(--muted); font-size: .77rem; margin-top: .2rem; }
 .status { display: inline-block; flex: none; font-size: .75rem; line-height: 1.45; font-weight: 650; color: var(--muted); background: var(--page); border-radius: .25rem; padding: .1rem .42rem; text-transform: capitalize; }
 .status[data-status="complete"], .status[data-status="covered"] { color: var(--good); background: var(--good-bg); }
-.status[data-status="failed"], .status[data-status="unresolved"], .status[data-status="partial"] { color: var(--attention); background: var(--attention-bg); }
+.status[data-status="failed"], .status[data-status="unresolved"], .status[data-status="partial"], .status[data-status="recovery needed"] { color: var(--attention); background: var(--attention-bg); }
 
 .detail { min-width: 0; width: min(100%, 70rem); margin-inline: auto; padding: clamp(1rem, 4vw, 3.3rem); overflow-wrap: anywhere; }
 .detail-heading { padding-bottom: 1.35rem; }

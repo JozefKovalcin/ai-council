@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from ai_council.providers import Codex, Ollama, ProviderError, _codex_result
+from ai_council.sessions import SessionCancelled
 
 
 LOCAL_MODEL = {"name": "demo:8b", "size": 1_000_000}
@@ -81,6 +82,51 @@ class OllamaTests(unittest.TestCase):
         self.assertEqual(result["response"], "one two")
         self.assertEqual(result["eval_count"], 5)
         self.assertLessEqual(result["first_token_ms"], result["first_response_token_ms"])
+
+    def test_cancellation_after_model_lookup_prevents_a_generation_request(self):
+        cancelled = False
+
+        def check_cancelled():
+            if cancelled:
+                raise SessionCancelled()
+
+        def inventory(_limit):
+            nonlocal cancelled
+            cancelled = True
+            return json.dumps({"models": [LOCAL_MODEL]}).encode()
+
+        with patch("ai_council.providers.http.client.HTTPConnection") as connect:
+            response = connect.return_value.getresponse.return_value.__enter__.return_value
+            response.status = 200
+            response.read.side_effect = inventory
+            with self.assertRaises(SessionCancelled):
+                Ollama("demo:8b", check_cancelled=check_cancelled).generate("sample prompt")
+            requests = [call.args[:2] for call in connect.return_value.request.call_args_list]
+        self.assertEqual(requests, [("GET", "/api/tags")])
+
+    def test_cancellation_on_thinking_packet_closes_stream_without_forwarding_content(self):
+        cancelled = False
+        visible = []
+
+        def check_cancelled():
+            if cancelled:
+                raise SessionCancelled()
+
+        def reasoning_packet(_limit):
+            nonlocal cancelled
+            cancelled = True
+            return b'{"thinking":"private reasoning"}\n'
+
+        with patch("ai_council.providers.http.client.HTTPConnection") as connect:
+            response = connect.return_value.getresponse.return_value.__enter__.return_value
+            response.status = 200
+            response.readline.side_effect = reasoning_packet
+            with self.assertRaises(SessionCancelled):
+                Ollama(check_cancelled=check_cancelled)._request(
+                    "POST", "/api/generate", {"stream": True}, on_text=visible.append,
+                )
+            connect.return_value.close.assert_called_once_with()
+        self.assertEqual(visible, [])
 
     def test_deadline_interrupts_read_even_when_socket_does_not_time_out(self):
         with (

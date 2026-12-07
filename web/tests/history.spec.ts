@@ -116,3 +116,24 @@ test('streams a provisional fragment across reload and cancels without saving it
   await expect(page.getByRole('heading', { name: 'Final prompt' })).toHaveCount(0)
   await expect(page.getByText('Local proposal', { exact: true })).toBeVisible()
 })
+
+test('watches for a CLI outcome after a browser recovery notice', async ({ page }) => {
+  let resumed = false
+  await page.route(/\/api\/sessions\/[a-f0-9]{32}$/, async (route) => {
+    const response = await route.fetch()
+    if (resumed) return route.fulfill({ response })
+    const detail = await response.json()
+    await route.fulfill({
+      response, json: { ...detail, status: 'running', recovery_required: true, steps: [], final: null,
+        final_verification: null },
+    })
+  })
+  await page.goto('/')
+  await page.getByRole('link', { name: /Recover an older workflow/ }).click()
+  await expect(page.getByRole('heading', { name: 'Recover an older workflow.' })).toBeVisible()
+  const notice = page.getByText('The previous browser run stopped before its final status could be saved.')
+  await expect(notice).toBeVisible()
+  resumed = true
+  await expect(notice).toHaveCount(0)
+  await expect(page.getByRole('heading', { name: 'Final prompt' })).toBeVisible()
+})

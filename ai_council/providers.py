@@ -46,12 +46,15 @@ def _usage(value: dict, keys: tuple[str, ...]) -> dict[str, int]:
 
 
 class Ollama:
-    def __init__(self, model: str = "", timeout: int = 120, *, context: int = 8192):
+    def __init__(self, model: str = "", timeout: int = 120, *, context: int = 8192, check_cancelled=None):
         self.model = model
         self.timeout = timeout
         self.context = context
+        self.check_cancelled = check_cancelled
 
     def _request(self, method: str, path: str, payload: dict | None = None, *, on_text=None) -> dict:
+        if self.check_cancelled is not None:
+            self.check_cancelled()
         connection = http.client.HTTPConnection("127.0.0.1", 11434, timeout=self.timeout)
         started = monotonic_ns()
         expired = Event()
@@ -105,6 +108,8 @@ class Ollama:
         timings = {}
         remaining = 1_048_576
         while raw := response.readline(remaining + 1):
+            if self.check_cancelled is not None:
+                self.check_cancelled()
             remaining -= len(raw)
             elapsed_ms = (monotonic_ns() - started) // 1_000_000
             if remaining < 0:

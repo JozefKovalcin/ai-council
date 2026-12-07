@@ -39,6 +39,7 @@ export type SessionDetail = Session & {
   final_verification: Coverage | null
   stale_stages: string[]
   live: boolean
+  recovery_required: boolean
 }
 
 type LoadResult<T> = { data: T } | { error: string }
