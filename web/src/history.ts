@@ -40,6 +40,8 @@ export type SessionDetail = Session & {
   stale_stages: string[]
   live: boolean
   recovery_required: boolean
+  cloud_budget: { attempted_stages: string[]; limit: number; remaining: number } | null
+  approval_expired: boolean
 }
 
 type LoadResult<T> = { data: T } | { error: string }

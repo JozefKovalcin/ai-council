@@ -9,6 +9,7 @@ export function NewSession({ onStarted }: { onStarted: (id: string) => void }) {
   const [task, setTask] = useState('')
   const [chosenModel, setModel] = useState('')
   const [context, setContext] = useState(8192)
+  const [mode, setMode] = useState<'local' | 'hybrid'>('local')
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState('')
   const [reload, setReload] = useState(0)
@@ -33,7 +34,7 @@ export function NewSession({ onStarted }: { onStarted: (id: string) => void }) {
       const response = await fetch('/api/sessions', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ task, model, context }),
+        body: JSON.stringify({ task, model, context, mode }),
       })
       if (!response.ok) {
         const problem = await response.json() as { detail?: unknown }
@@ -52,7 +53,7 @@ export function NewSession({ onStarted }: { onStarted: (id: string) => void }) {
   return (
     <div className="new-session">
       <header className="detail-heading">
-        <h2>New local session</h2>
+        <h2>New session</h2>
         <p className="message">Generate an implementation prompt with an installed Ollama model.</p>
       </header>
       <form className="sheet run-form" onSubmit={(event) => void submit(event)}>
@@ -76,6 +77,15 @@ export function NewSession({ onStarted }: { onStarted: (id: string) => void }) {
               </select>
             </label>
           </div>
+          <label htmlFor="mode">Execution mode
+            <select id="mode" value={mode} onChange={(event) => setMode(event.currentTarget.value === 'hybrid' ? 'hybrid' : 'local')}>
+              <option value="local">Local only</option>
+              <option value="hybrid">Hybrid with Codex</option>
+            </select>
+          </label>
+          {mode === 'hybrid' && (
+            <p className="form-note">Uses the installed Codex CLI with ChatGPT sign-in. Review and approve each of up to two requests before it is sent.</p>
+          )}
           {inventory && !models.length && (
             <div className="form-message">
               <p>{'error' in inventory ? 'Start Ollama to load installed models.' : 'Install a model in Ollama, then reload the list.'}</p>
@@ -83,7 +93,9 @@ export function NewSession({ onStarted }: { onStarted: (id: string) => void }) {
             </div>
           )}
           {error && <p className="coverage-note stale" role="alert">{error}</p>}
-          <button type="submit" className="button" disabled={!valid || submitting}>{submitting ? 'Starting…' : 'Start local council'}</button>
+          <button type="submit" className="button" disabled={!valid || submitting}>
+            {submitting ? 'Starting…' : (mode === 'local' ? 'Start local council' : 'Start hybrid council')}
+          </button>
         </fieldset>
       </form>
     </div>

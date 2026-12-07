@@ -263,14 +263,17 @@ def _codex_result(stdout: bytes, stderr: bytes, returncode: int, model: str | No
 class Codex:
     def __init__(
         self, executable: Path, model: str | None = None, timeout: int = 120,
-        reasoning_effort: str | None = None,
+        reasoning_effort: str | None = None, *, check_cancelled=None,
     ):
         self.executable = executable
         self.model = model
         self.timeout = timeout
         self.reasoning_effort = reasoning_effort
+        self.check_cancelled = check_cancelled
 
     def generate(self, prompt: str) -> Generation:
+        if self.check_cancelled is not None:
+            self.check_cancelled()
         # Keep the existing Codex auth store while removing alternate credentials and endpoints.
         env = {
             key: value for key, value in os.environ.items()
@@ -310,6 +313,8 @@ class Codex:
                     status.stdout + b"\n" + status.stderr
                 ).splitlines():
                     raise ProviderError("Codex requires an existing ChatGPT login. Check 'codex login status'.")
+                if self.check_cancelled is not None:
+                    self.check_cancelled()
                 result = subprocess.run(
                     [*args, "-"], input=prompt.encode(), capture_output=True,
                     cwd=directory, env=env, timeout=self.timeout, check=False,

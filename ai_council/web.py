@@ -14,8 +14,8 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import ClientDisconnect
 
 from .local_runs import LocalRuns, UnknownLocalModel
-from .providers import Ollama, ProviderError
-from .sessions import DATABASE, PROJECT_ROOT, open_history
+from .providers import Codex, Ollama, ProviderError, find_codex
+from .sessions import DATABASE, PROJECT_ROOT, CloudApprovalExpired, open_history
 from .workflow import validate_task
 from .workload import WorkloadBusy
 
@@ -59,6 +59,22 @@ class FinalCoverage(BaseModel):
     unresolved_targets: list[str]
 
 
+class CloudBudget(BaseModel):
+    attempted_stages: list[str]
+    limit: int
+    remaining: int
+
+
+class CloudReview(BaseModel):
+    id: str
+    stage: Literal["codex_proposal", "synthesis"]
+    prompt: str
+    attempt: int
+    limit: int
+    expires_after_seconds: int
+    destination: Literal["Codex via ChatGPT"] = "Codex via ChatGPT"
+
+
 class SessionDetail(SessionSummary):
     final: str | None
     steps: list[Checkpoint]
@@ -66,13 +82,16 @@ class SessionDetail(SessionSummary):
     final_verification: FinalCoverage | None = None
     live: bool = False
     recovery_required: bool = False
+    cloud_budget: CloudBudget | None = None
+    approval_expired: bool = False
 
 
-class LocalRunInput(BaseModel):
+class SessionInput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     task: str
     model: str = Field(min_length=1, max_length=256)
     context: Literal[8192, 16384] = 8192
+    mode: Literal["local", "hybrid"] = "local"
 
 
 def require_browser_origin(request: Request):
@@ -87,7 +106,7 @@ def require_local_stream(request: Request):
         raise HTTPException(403, "Open the session on the local AI Council page.")
 
 
-async def local_run_input(request: Request) -> LocalRunInput:
+async def session_input(request: Request) -> SessionInput:
     require_browser_origin(request)
     if request.headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json":
         raise HTTPException(415, "Send the session as JSON.")
@@ -103,11 +122,11 @@ async def local_run_input(request: Request) -> LocalRunInput:
     except ClientDisconnect:
         raise HTTPException(400, "The session request was interrupted.") from None
     try:
-        value = LocalRunInput.model_validate_json(body)
+        value = SessionInput.model_validate_json(body)
         validate_task(value.task)
         return value
     except ValueError:
-        raise HTTPException(422, "Supply a model, a supported context, and a task of 1–3,000 UTF-8 bytes.") from None
+        raise HTTPException(422, "Supply a supported mode, model, context, and a task of 1–3,000 UTF-8 bytes.") from None
 
 
 @contextmanager
@@ -119,8 +138,13 @@ def read_history(database: Path):
         raise HTTPException(503, "Session data is unavailable. Check the workspace with the CLI.") from None
 
 
-def create_app(database: Path = DATABASE, *, web_build: Path = WEB_BUILD, ollama=Ollama) -> FastAPI:
-    local = LocalRuns(database, ollama)
+def browser_codex(check_cancelled):
+    return Codex(find_codex(None), check_cancelled=check_cancelled)
+
+
+def create_app(database: Path = DATABASE, *, web_build: Path = WEB_BUILD, ollama=Ollama,
+               codex=browser_codex) -> FastAPI:
+    local = LocalRuns(database, ollama, codex)
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -159,9 +183,11 @@ def create_app(database: Path = DATABASE, *, web_build: Path = WEB_BUILD, ollama
 
     @app.post("/api/sessions", status_code=202)
     async def start_session(request: Request, response: Response) -> dict[str, str]:
-        value = await local_run_input(request)
+        value = await session_input(request)
         try:
-            session_id = await asyncio.wrap_future(local.start(value.task, value.model, value.context))
+            session_id = await asyncio.wrap_future(
+                local.start(value.task, value.model, value.context, hybrid=value.mode == "hybrid"),
+            )
         except WorkloadBusy:
             raise HTTPException(409, "Another AI Council workload is running. Try again when it finishes.") from None
         except UnknownLocalModel:
@@ -183,8 +209,28 @@ def create_app(database: Path = DATABASE, *, web_build: Path = WEB_BUILD, ollama
             recovery_required = running and local.needs_recovery(session_id)
             return SessionDetail.model_validate({
                 **session, "live": running and not recovery_required and local.active(session_id) is not None,
-                "recovery_required": recovery_required,
+                "recovery_required": recovery_required, "cloud_budget": session["cloud_usage"],
+                "approval_expired": session["status"] == "cancelled" and session["error"] == CloudApprovalExpired.reason,
             })
+
+    @app.get(
+        "/api/sessions/{session_id}/cloud-preview", response_model=CloudReview,
+        dependencies=[Depends(require_local_stream)],
+    )
+    def cloud_preview(session_id: SESSION_ID):
+        live = local.active(session_id)
+        preview = live.pending_cloud() if live is not None else None
+        if preview is None:
+            raise HTTPException(404, "No Codex payload is awaiting approval.")
+        return preview
+
+    @app.post("/api/sessions/{session_id}/cloud-preview/{preview_id}/approve", status_code=202)
+    def approve_cloud(session_id: SESSION_ID, preview_id: SESSION_ID, request: Request) -> dict[str, str]:
+        require_browser_origin(request)
+        live = local.active(session_id)
+        if live is None or not live.approve_cloud(preview_id):
+            raise HTTPException(409, "This Codex preview is no longer available for approval.")
+        return {"status": "approved"}
 
     @app.get(
         "/api/sessions/{session_id}/events", response_class=EventSourceResponse,

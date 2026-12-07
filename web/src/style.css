@@ -146,6 +146,10 @@ summary { cursor: pointer; padding: .5rem 0; }
 .live-status { font-weight: 650; }
 .live-preview { margin-top: .65rem; border-top: 1px solid var(--line); padding-top: .65rem; }
 .live-preview pre { margin-top: .3rem; max-height: 20rem; overflow-y: auto; }
+.cloud-review { margin-top: .85rem; padding: .8rem; border: 1px solid var(--control-line); border-radius: .4rem; background: var(--page); }
+.cloud-review .form-note { margin-top: .3rem; }
+.cloud-review pre { max-height: 22rem; overflow: auto; margin: .65rem 0; padding: .6rem; background: var(--paper); border: 1px solid var(--line); }
+.cloud-review .coverage-note { margin-top: .5rem; }
 .new-session { max-width: 46rem; }
 .run-form { padding: clamp(1rem, 3vw, 1.5rem); }
 .run-form fieldset { display: grid; min-width: 0; gap: .7rem; }

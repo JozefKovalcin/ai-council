@@ -30,12 +30,19 @@ def fixture_ollama(model="", *, timeout=120, context=8192, check_cancelled=None)
             return [{"name": "browser-test-model"}]
 
         def generate(self, prompt, *, format_schema=None, on_text=None):
+            inputs = json.loads(prompt)["input"]
+            if "synthesized_prompt" in inputs:
+                report = {"assessments": [{
+                    "target_id": "task", "status": "covered",
+                    "reason": "The prompt preserves the source.", "quote": inputs["synthesized_prompt"],
+                }]}
+                return Generation(json.dumps(report), "browser-test-model", {})
             output = super().generate(prompt, format_schema=format_schema)
             if format_schema is None:
                 chunk = len(output.text) // 2
                 if on_text:
                     on_text(output.text[:chunk])
-                slow = json.loads(prompt)["input"]["task"].startswith("Cancel the local fixture")
+                slow = inputs["task"].startswith("Cancel the local fixture")
                 sleep(3 if slow and output.text.startswith("Validate") else 0.7)
                 if on_text:
                     on_text(output.text[chunk:])
@@ -43,9 +50,17 @@ def fixture_ollama(model="", *, timeout=120, context=8192, check_cancelled=None)
 
     return LocalFixture(
         "Local proposal saved.", '{"findings":[]}', "Validate CSV with the local parser.",
-        '{"assessments":[{"target_id":"task","status":"covered","reason":"Uses a local parser.",'
-        '"quote":"Validate CSV with the local parser."}]}',
     )
+
+
+def fixture_codex(check_cancelled):
+    class CodexFixture:
+        def generate(self, prompt):
+            check_cancelled()
+            inputs = json.loads(prompt)["input"]
+            result = "Hybrid synthesis keeps the input intact." if "revised_ollama_proposal" in inputs else "Codex draft."
+            return Generation(result, "codex-fixture", {})
+    return CodexFixture()
 
 
 def seed(database: Path):
@@ -91,7 +106,10 @@ def main():
     with TemporaryDirectory(prefix="browser-fixture-", dir=local) as temporary:
         database = Path(temporary) / "fixture.sqlite3"
         seed(database)
-        uvicorn.run(create_app(database, ollama=fixture_ollama), host="127.0.0.1", port=8766, access_log=False)
+        uvicorn.run(
+            create_app(database, ollama=fixture_ollama, codex=fixture_codex),
+            host="127.0.0.1", port=8766, access_log=False,
+        )
 
 
 if __name__ == "__main__":

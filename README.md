@@ -23,7 +23,7 @@
 - **Deterministic 6-Stage Deliberation State Machine:** Every completed stage commits immediately to a local SQLite v5 store (`.council-local/council.sqlite3`). Interrupted, cancelled, or failed sessions preserve prior stages and resume cleanly without repeating completed inference.
 - **Anti-Hallucination Citation Guards:** Cross-examination findings, rebuttals, and final coverage assessments are validated against strict JSON schemas, reject duplicate JSON keys, and require **contiguous verbatim quotes** from the task or proposals before a checkpoint is accepted.
 - **Versioned Requirements & SHA-256 File Evidence:** Extract or author structured requirements (`R001`, `R002`, ...) with immutable revisions, stale-stage detection, and project-local file evidence backed by full-file SHA-256 drift checks.
-- **Strict Local/Cloud Security Boundary:** Runs 100% locally against loopback Ollama by default (`0` runtime Python dependencies for the core CLI). Optional hybrid runs require explicit `--allow-cloud` consent, preview every outbound payload on `stderr`, enforce a durable 2-call Codex ledger in SQLite, and execute Codex in a read-only sandbox with tool calls disabled.
+- **Local and cloud routing:** Runs locally against loopback Ollama by default. Hybrid use requires `--allow-cloud` in the CLI or approval of each exact payload in the browser. Both paths use the two-attempt SQLite ledger and run Codex in a read-only sandbox with tool features disabled.
 - **Loopback Web Workspace with Live SSE & Safe Cancellation:** Built with FastAPI, React 19, TypeScript, and Tailwind CSS v4. Shares the CLI's cross-process GPU workload lock, streams provisional stage output over Server-Sent Events, and serializes cancellation at checkpoint boundaries.
 
 ---
@@ -59,6 +59,8 @@ Open **`http://127.0.0.1:8765/`** in your browser:
 - Select **New session**, enter a task (up to 3,000 UTF-8 bytes), choose an installed Ollama model and context window (`8,192` or `16,384` tokens), and click **Start local council**.
 - Watch live stage progress and provisional streamed output. **Cancel session** stops the current browser run at the next provider packet or request boundary and preserves earlier checkpoints. If Ollama is silent, its request timeout bounds the wait.
 - Browse the 50 most recent sessions, search tasks, inspect individual stage checkpoints and final coverage assessments, or copy the synthesized implementation prompt.
+
+For a hybrid run, sign in to the installed Codex CLI with ChatGPT and choose **Hybrid with Codex**. The browser pauses at each Codex stage and displays the exact JSON for that request. Select **Approve and send to Codex** only for the payload you want to send. The first request contains the task and proposal instructions. The synthesis request can also contain generated proposals, findings, and rebuttals. Approvals expire after two minutes. Cancelling leaves completed stages available. A request already sent to Codex can finish before the session stops.
 
 ---
 

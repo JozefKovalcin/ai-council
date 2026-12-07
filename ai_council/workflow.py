@@ -2,6 +2,7 @@ from dataclasses import asdict
 from functools import partial
 import json
 from time import monotonic
+import unicodedata
 
 from .final_verification import VERIFICATION_SCHEMA, parse_verification, verification_targets
 from .findings import REVIEW_SCHEMA, findings_report, parse_review
@@ -90,6 +91,11 @@ def run_council(task, local, cloud=None, preview_cloud=None, *, checkpoint=None,
             "input": inputs,
         }, ensure_ascii=False, separators=(",", ":"))
         if use_cloud:
+            # Keep controls visible in both the preview and the actual outgoing JSON.
+            prompt = "".join(
+                json.dumps(character)[1:-1] if unicodedata.category(character) in {"Cc", "Cf", "Zl", "Zp"}
+                else character for character in prompt
+            )
             preview_cloud(prompt)
             if before_cloud is not None:
                 before_cloud(stage)

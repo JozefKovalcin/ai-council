@@ -47,6 +47,12 @@ class SessionCancelled(Exception):
     """Stop the active session at a safe boundary."""
 
 
+class CloudApprovalExpired(SessionCancelled):
+    """The browser did not approve the current cloud request in time."""
+
+    reason = "Codex approval expired."
+
+
 class SessionStateWriteError(sqlite3.OperationalError):
     """The terminal status could not be committed."""
 
@@ -295,6 +301,8 @@ class SessionStore:
             detail = None if cancelled else (
                 str(error) if isinstance(error, ProviderError) else "Council execution failed."
             )
+            if isinstance(error, CloudApprovalExpired):
+                detail = error.reason
             for attempt in range(2):
                 try:
                     self._set_terminal_state(session_id, status, detail)

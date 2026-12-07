@@ -119,6 +119,7 @@ function SessionView({ item }: { item: SessionDetail }) {
         <div className="detail-meta"><span>{item.mode === 'hybrid' ? 'Hybrid run' : 'Local run'}</span><Status value={detailStatus(item)} /><span>{sessionDate(item.created_at)}</span></div>
         <h2>{title}</h2>
         <p className="model-line">{[item.local_model, item.codex_model].filter(Boolean).join(' + ')}</p>
+        {item.cloud_budget && <p className="form-note">Codex attempts {item.cloud_budget.attempted_stages.length} / {item.cloud_budget.limit}</p>}
         {title !== item.task.trim() && (
           <details className="task-details"><summary>Original task</summary><p className="plain-text">{item.task}</p></details>
         )}
@@ -127,6 +128,7 @@ function SessionView({ item }: { item: SessionDetail }) {
         ? <LiveProgress id={item.id} stages={stages} />
         : <p className="run-progress" role="status">Session in progress. Saved stages update automatically.</p>)}
       {item.recovery_required && <p className="coverage-note stale" role="alert">The previous browser run stopped before its final status could be saved.</p>}
+      {item.approval_expired && <p className="coverage-note stale">Codex approval expired.</p>}
       {item.mode === 'local' && item.stale_stages.length === 0 && (item.recovery_required || ['failed', 'interrupted', 'cancelled'].includes(item.status)) && (
         <p className="coverage-note stale">To continue from saved stages, run <code>python -m ai_council resume {item.id}</code> from PowerShell.</p>
       )}

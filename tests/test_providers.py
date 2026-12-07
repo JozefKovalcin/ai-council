@@ -243,6 +243,25 @@ class CodexTests(unittest.TestCase):
                 Codex(CODEX_PATH).generate("sample prompt")
         run.assert_called_once()
 
+    def test_cancellation_during_login_check_prevents_exec(self):
+        cancelled = False
+
+        def check_cancelled():
+            if cancelled:
+                raise SessionCancelled()
+
+        def login(*_args, **_kwargs):
+            nonlocal cancelled
+            cancelled = True
+            return subprocess.CompletedProcess([], 0, b"Logged in using ChatGPT\n", b"")
+
+        with patch("ai_council.providers.subprocess.run", side_effect=login) as run:
+            with self.assertRaises(SessionCancelled):
+                Codex(CODEX_PATH, check_cancelled=check_cancelled).generate("approved prompt")
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0][-2:], ["login", "status"])
+            self.assertNotIn("input", run.call_args.kwargs)
+
     def test_reports_exec_deadline_without_raw_diagnostics(self):
         authentication = subprocess.CompletedProcess([], 0, b"", b"Logged in using ChatGPT\n")
         expired = subprocess.TimeoutExpired(["codex"], 3, stderr=b"private diagnostic detail")

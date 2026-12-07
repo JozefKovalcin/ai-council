@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { CloudReview } from './CloudReview'
 
 type Preview = {
   stage: string | null
@@ -6,6 +7,7 @@ type Preview = {
   elapsed_seconds: number
   cancelling: boolean
   cancellable: boolean
+  cloud_review: boolean
 }
 
 export function LiveProgress({ id, stages }: { id: string; stages: Record<string, string> }) {
@@ -58,6 +60,9 @@ export function LiveProgress({ id, stages }: { id: string; stages: Record<string
           {cancelling ? 'Cancellation requested.' : (stage ? stages[stage] ?? stage : 'Session in progress.')}
         </p>
         {preview && <p className="form-note">Elapsed {preview.elapsed_seconds} s</p>}
+        {preview?.cloud_review && stage && !cancelling && (
+          <CloudReview key={stage} session={id} stage={stage} elapsed={preview.elapsed_seconds} />
+        )}
         {preview?.text && !cancelling && (
           <div className="live-preview">
             <p className="form-note">Provisional output</p>
