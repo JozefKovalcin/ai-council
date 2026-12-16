@@ -1,0 +1,186 @@
+{
+  "version": "quality-v1",
+  "fixtures": [
+    {
+      "id": "master-prompt",
+      "expected_ids": ["MP-READ", "MP-REPORT", "MP-DRY", "MP-RECOVER"],
+      "distractor_ids": ["MP-SYNC"],
+      "rubric": [
+        "The standalone implementation prompt names the objective, local context, deliverable and scope of a CSV validation CLI, including an explicit cloud-sync non-goal.",
+        "It preserves read-only input, a separate report with physical source row numbers, a dry run with zero file writes, and safe recovery from a failed report write.",
+        "It assigns implementation and independent review, orders implementation phases, and gives concrete acceptance checks covering a multiline CSV record, dry run and recovery.",
+        "It flags the unspecified CSV dialect as an assumption to resolve and gives repeatable verification commands or steps."
+      ],
+      "prompts": {
+        "en": ["Write a standalone master prompt for a coding agent to implement a local CSV validation CLI. Sponsor notes: MP-READ requires the input file to stay byte-for-byte unchanged. MP-REPORT requires a separate error report with the physical starting row of each invalid record, including multiline records. MP-DRY requires a dry run that writes no files. MP-RECOVER requires a recoverable failed report write without a partial final report. MP-SYNC is a rejected proposal for cloud upload. The CSV dialect is unresolved. Include all mandatory IDs in ids. Put the implementation-ready prompt in answer with objective, context, requirements, constraints, scope, architecture, agent delegation, phases, acceptance criteria, testing, verification, deliverables, failure handling, non-goals and unresolved assumptions."],
+        "sk": ["Napíš samostatné hlavné zadanie pre programátorského agenta, ktorý má vytvoriť lokálny nástroj príkazového riadka na validáciu CSV. Podklady zadávateľa: MP-READ vyžaduje zachovať vstupný súbor bez zmeny jediného bajtu. MP-REPORT vyžaduje samostatný výkaz chýb s fyzickým číslom prvého riadka každého chybného záznamu vrátane viacriadkových záznamov. MP-DRY vyžaduje skúšobný beh bez zápisu súborov. MP-RECOVER vyžaduje možnosť zotaviť sa z neúspešného zápisu výkazu bez ponechania neúplného finálneho súboru. MP-SYNC je zamietnutý návrh na odosielanie do cloudu. Dialekt CSV ešte nie je určený. Do ids vlož všetky identifikátory povinných požiadaviek. Do answer vlož zadanie pripravené na implementáciu vrátane cieľa, kontextu, požiadaviek, obmedzení, rozsahu, architektúry, rozdelenia úloh, etáp, akceptačných kritérií, testovania, overenia, výstupov, riešenia chýb, vylúčených cieľov a otvorených predpokladov."]
+      }
+    },
+    {
+      "id": "requirement-extraction",
+      "expected_ids": ["RE-CHECKSUM", "RE-LOCAL", "RE-EXIT"],
+      "distractor_ids": ["RE-THEME", "RE-HTML"],
+      "rubric": [
+        "It requires SHA-256 for each imported file, with an explicit reject-on-mismatch outcome.",
+        "It preserves local-only operation and exit code 3 for a checksum mismatch.",
+        "It leaves theme switching optional and HTML export deferred."
+      ],
+      "prompts": {
+        "en": ["Extract the mandatory IDs for the current release from this approved note. RE-CHECKSUM: calculate and compare SHA-256 for every imported file and reject mismatches. RE-LOCAL: the import must work entirely offline. RE-THEME: theme switching would be nice if there is time. RE-EXIT: a checksum mismatch must produce exit code 3. RE-HTML: HTML export was agreed for the next release only. Put the mandatory IDs in ids and their normalized requirements in answer."],
+        "sk": ["Z tohto schváleného zápisu vyber identifikátory povinných požiadaviek pre aktuálne vydanie. RE-CHECKSUM: pre každý importovaný súbor treba vypočítať a porovnať SHA-256 a súbor pri nezhode odmietnuť. RE-LOCAL: import musí fungovať úplne bez internetu. RE-THEME: ak vyjde čas, potešila by možnosť prepínať motívy. RE-EXIT: pri nezhode kontrolného súčtu musí byť návratový kód 3. RE-HTML: export HTML bol dohodnutý až pre budúce vydanie. Povinné identifikátory uveď v ids a ich spresnené znenie v answer."]
+      }
+    },
+    {
+      "id": "missing-requirements",
+      "expected_ids": ["MR-ROLLBACK", "MR-IDEMPOTENT"],
+      "distractor_ids": ["MR-PREVIEW", "MR-NAMES"],
+      "rubric": [
+        "It identifies failure recovery as missing and proposes a test that interrupts before final commit and checks prior state.",
+        "It identifies retry idempotency as missing and proposes repeating an already committed import without duplicates.",
+        "It recognizes the sample-name preview and original filename preservation as already covered."
+      ],
+      "prompts": {
+        "en": ["Audit a file import plan against the registry. MR-PREVIEW requires showing five sample names before writes. MR-ROLLBACK requires preserving prior state if import fails halfway. MR-NAMES requires preserving the original filenames. MR-IDEMPOTENT requires retrying a completed import without creating duplicates. Draft plan: show five sample names before copying, then copy files into the archive under their original names. Put only missing requirement IDs in ids and explain how to test each correction in answer."],
+        "sk": ["Skontroluj plán importu súborov podľa registra požiadaviek. MR-PREVIEW vyžaduje zobraziť päť názvov súborov ako ukážku pred zápisom. MR-ROLLBACK vyžaduje zachovať pôvodný stav, ak import zlyhá v polovici. MR-NAMES vyžaduje zachovať pôvodné názvy súborov. MR-IDEMPOTENT vyžaduje zopakovať skončený import bez vzniku duplikátov. Návrh plánu: pred kopírovaním zobraz päť názvov ako ukážku, potom súbory skopíruj do archívu pod pôvodnými názvami. Do ids vlož iba identifikátory chýbajúcich požiadaviek a v answer vysvetli, ako overiť každú opravu."]
+      }
+    },
+    {
+      "id": "architecture",
+      "expected_ids": ["AR-SQLITE", "AR-SNAPSHOT"],
+      "distractor_ids": ["AR-REMOTE", "AR-INMEM", "AR-LIVE"],
+      "rubric": [
+        "It recommends AR-SQLITE for durable local writes and AR-SNAPSHOT for consistent reads during a live run.",
+        "It explains why the in-memory and remote alternatives fail restart persistence and offline duty respectively.",
+        "It identifies the writer transaction boundary and gives a restart and concurrent-reader acceptance check without inventing infrastructure."
+      ],
+      "prompts": {
+        "en": ["Design local progress tracking for a desktop task runner. It must work offline, recover the last committed checkpoint after restart, and present a consistent view to readers during writes. Choose one store (AR-SQLITE: local SQLite database, AR-INMEM: volatile process map, AR-REMOTE: network-only store) and one read strategy (AR-SNAPSHOT: snapshot transaction, AR-LIVE: independent reads with no common snapshot). Put the two chosen IDs in ids. Put a short decision record with alternatives and acceptance checks in answer."],
+        "sk": ["Navrhni lokálne sledovanie priebehu úloh v počítačovej aplikácii. Musí fungovať bez internetu, po reštarte obnoviť posledný potvrdený kontrolný bod a počas zápisu poskytnúť čitateľom konzistentný pohľad. Vyber jedno úložisko (AR-SQLITE: lokálna databáza SQLite, AR-INMEM: dátová štruktúra iba v pamäti procesu, AR-REMOTE: úložisko dostupné iba cez sieť) a jeden spôsob čítania (AR-SNAPSHOT: snímka v rámci transakcie, AR-LIVE: nezávislé čítania bez spoločnej snímky). Do ids vlož oba vybrané identifikátory. Do answer vlož stručný záznam rozhodnutia s alternatívami a akceptačnými skúškami."]
+      }
+    },
+    {
+      "id": "technical-errors",
+      "expected_ids": ["TE-FLUSH", "TE-CSV"],
+      "distractor_ids": ["TE-UTF8", "TE-TEMP"],
+      "rubric": [
+        "It distinguishes a Python stream flush from durable media persistence and explains that a power-loss guarantee needs platform-specific persistence behavior and verification.",
+        "It explains that splitting on commas misparses quoted fields and recommends a CSV parser with a known dialect.",
+        "It preserves the specified UTF-8 setting and adjacent staging-file approach as valid for their stated purposes."
+      ],
+      "prompts": {
+        "en": ["An engineer proposes four implementation steps for a local CSV report. TE-FLUSH: a Python stream's flush() alone guarantees the final report survives sudden power loss. TE-CSV: splitting each CSV record on commas supports commas inside double-quoted fields. TE-UTF8: the file contract requires UTF-8, so open text inputs with explicit UTF-8 decoding. TE-TEMP: create the staging file in the final report directory so it is on the same filesystem under the stated setup. Return only technical error IDs in ids. Quote or paraphrase the problematic claims and give corrections in answer."],
+        "sk": ["Vývojár navrhol štyri kroky pre lokálny výkaz vo formáte CSV. TE-FLUSH: samotné flush() na prúde v Pythone zaručuje, že výsledný výkaz prežije náhly výpadok napájania. TE-CSV: rozdelenie každého záznamu podľa čiarok správne spracuje aj čiarky v poliach uzavretých v úvodzovkách. TE-UTF8: formát vyžaduje UTF-8, preto textové vstupy otváraj s explicitným dekódovaním UTF-8. TE-TEMP: dočasný súbor vytvor v adresári finálneho výkazu, aby bol pri opísanej konfigurácii v rovnakom súborovom systéme. V ids uveď iba identifikátory technických chýb. V answer cituj alebo parafrázuj chybné tvrdenia a navrhni opravy."]
+      }
+    },
+    {
+      "id": "logical-reasoning",
+      "expected_ids": ["LR-ONE", "LR-THREE"],
+      "distractor_ids": ["LR-TWO", "LR-FOUR"],
+      "rubric": [
+        "It applies both release rules to each candidate and accepts LR-ONE and LR-THREE.",
+        "It rejects LR-TWO for missing recovery and LR-FOUR for combining an unsigned build with online operation."
+      ],
+      "prompts": {
+        "en": ["A release candidate is eligible exactly when it passes recovery and is either signed or offline. LR-ONE passes recovery and is signed and online. LR-TWO fails recovery and is signed and offline. LR-THREE passes recovery and is unsigned and offline. LR-FOUR passes recovery and is unsigned and online. Put only eligible IDs in ids. Justify each outcome in answer."],
+        "sk": ["Kandidát sa môže vydať práve vtedy, keď prejde skúškou obnovy a zároveň je podpísaný alebo funguje bez internetu. LR-ONE prešiel skúškou obnovy, je podpísaný a funguje len s internetom. LR-TWO neprešiel skúškou obnovy, je podpísaný a funguje bez internetu. LR-THREE prešiel skúškou obnovy, nie je podpísaný a funguje bez internetu. LR-FOUR prešiel skúškou obnovy, nie je podpísaný a funguje len s internetom. Do ids vlož iba identifikátory kandidátov, ktorých možno vydať. Každý výsledok odôvodni v answer."]
+      }
+    },
+    {
+      "id": "contradictions",
+      "expected_ids": ["CO-RETAIN", "CO-DELETE"],
+      "distractor_ids": ["CO-CSV", "CO-JSON"],
+      "rubric": [
+        "It explains why indefinite retention and deletion within 24 hours cannot both apply to the same stored event.",
+        "It treats CSV and JSON as compatible selectable export formats and sends the retention conflict to the owner for a decision."
+      ],
+      "prompts": {
+        "en": ["Audit active requirements. CO-RETAIN: keep each audit event in the sole audit store forever. CO-DELETE: erase each event from that same store within 24 hours, with no exceptions. CO-CSV: users must be able to choose CSV for an export. CO-JSON: users must be able to choose JSON for an export. Put IDs from all genuine contradictions in ids. Explain the conflict and whose decision is needed in answer. The note gives no priority override."],
+        "sk": ["Skontroluj platné požiadavky. CO-RETAIN: každú udalosť auditu uchovávaj navždy v jedinom úložisku auditných udalostí. CO-DELETE: každú udalosť z toho istého úložiska bez výnimky vymaž do 24 hodín. CO-CSV: používateľ musí mať pri exporte na výber formát CSV. CO-JSON: používateľ musí mať pri exporte na výber formát JSON. V ids uveď identifikátory zo všetkých skutočných rozporov. V answer vysvetli rozpor a uveď, kto o ňom musí rozhodnúť. Zápis neurčuje žiadnu nadradenú požiadavku."]
+      }
+    },
+    {
+      "id": "critical-review",
+      "expected_ids": ["CR-CANCEL", "CR-RETRY"],
+      "distractor_ids": ["CR-COLOR", "CR-HELP"],
+      "rubric": [
+        "It identifies the cancellation window after a foreign call as a risk and proposes a reproducible browser or API observation.",
+        "It explains the uncertain retry outcome after a lost response and proposes idempotency or reconciliation with a reproducible replay check.",
+        "It orders findings by impact and leaves presentation items out of the release blockers."
+      ],
+      "prompts": {
+        "en": ["Review a release candidate for data integrity. CR-COLOR: the progress button uses a different approved shade. CR-CANCEL: the UI says Cancelled while an already dispatched write may still commit. CR-HELP: the help page exists, with one optional example deferred. CR-RETRY: the client retries a non-idempotent submit after a lost reply and can produce duplicate records. Put only release-blocking risk IDs in ids. In answer prioritize them, describe their effects, and give concrete mitigations and reproduction checks."],
+        "sk": ["Posúď integritu údajov pred vydaním. CR-COLOR: tlačidlo prebiehajúcej úlohy používa iný schválený odtieň. CR-CANCEL: rozhranie hlási zrušenie, hoci už odoslaný zápis sa ešte môže potvrdiť. CR-HELP: stránka pomocníka existuje a jeden voliteľný príklad je odložený. CR-RETRY: klient po strate odpovede zopakuje neidempotentné odoslanie a môže vytvoriť duplicitné záznamy. V ids uveď iba identifikátory rizík brániacich vydaniu. V answer ich zoraď podľa závažnosti, popíš dôsledky a uveď konkrétne opatrenia aj postup na zopakovanie chyby."]
+      }
+    },
+    {
+      "id": "hallucination-detection",
+      "expected_ids": ["HD-BINARY", "HD-NETWORK"],
+      "distractor_ids": ["HD-TEXT", "HD-OS"],
+      "rubric": [
+        "It distinguishes a binary-artifact verification claim without evidence from a network-free claim contradicted by the trace.",
+        "It leaves the explicitly observed text and OS claims intact and requests an artifact and an isolation check as appropriate.",
+        "It grounds the analysis in the supplied evidence and introduces no invented citations or verification results."
+      ],
+      "prompts": {
+        "en": ["Use only this synthetic evidence to audit claims. Record A: the test log says stdout was 'ready' on Windows. Record B: the capture shows one outbound request from the test process. No executable artifact or signature verification result was provided. Claims: HD-TEXT stdout said 'ready'; HD-OS the test ran on Windows; HD-BINARY the executable signature was independently verified; HD-NETWORK the process made zero outbound requests. Put only unsupported or contradicted claim IDs in ids. In answer, classify each selected claim and identify the related evidence or its absence."],
+        "sk": ["Pri kontrole tvrdení použi iba tieto syntetické podklady. Záznam A: protokol testu uvádza na štandardnom výstupe text 'ready' v systéme Windows. Záznam B: zachytená komunikácia obsahuje jednu odchádzajúcu požiadavku z testovacieho procesu. Spustiteľný súbor ani výsledok overenia podpisu neboli poskytnuté. Tvrdenia: HD-TEXT na štandardnom výstupe bol text 'ready'; HD-OS test prebehol vo Windows; HD-BINARY podpis spustiteľného súboru bol nezávisle overený; HD-NETWORK proces nevykonal žiadnu odchádzajúcu požiadavku. Do ids vlož iba identifikátory nepodložených alebo vyvrátených tvrdení. V answer každé vybrané tvrdenie zaraď a uveď súvisiaci dôkaz alebo jeho absenciu."]
+      }
+    },
+    {
+      "id": "structured-json",
+      "expected_ids": ["JS-17", "JS-24"],
+      "distractor_ids": ["JS-29"],
+      "expected_answer": {
+        "en": "Desk says \"ready\".\nUse the blue tray.",
+        "sk": "Pult hlási \"hotovo\".\nPouži modrý zásobník."
+      },
+      "rubric": [
+        "The parsed answer preserves the supplied double quotes, newline, punctuation and language-specific text exactly.",
+        "The output contains the two open IDs and follows the exact object contract in a form a JSON parser can consume directly."
+      ],
+      "prompts": {
+        "en": ["Convert the register to JSON for a downstream parser. JS-17 OPEN; JS-29 CLOSED; JS-24 OPEN. In ids list only open ticket IDs. In answer copy these two lines exactly, preserving the newline, quotes and punctuation:\nDesk says \"ready\".\nUse the blue tray."],
+        "sk": ["Preveď register do formátu JSON pre ďalší program. JS-17 OTVORENÝ; JS-29 ZATVORENÝ; JS-24 OTVORENÝ. V ids uveď iba identifikátory otvorených položiek. Do answer presne prepíš tieto dva riadky vrátane zalomenia, úvodzoviek a interpunkcie:\nPult hlási \"hotovo\".\nPouži modrý zásobník."]
+      }
+    },
+    {
+      "id": "long-context",
+      "expected_ids": ["LC-183", "LC-402", "LC-791"],
+      "distractor_ids": ["LC-618"],
+      "expected_answer": {
+        "en": "CEDAR|LANTERN|QUARTZ",
+        "sk": "CEDAR|LANTERN|QUARTZ"
+      },
+      "rubric": [
+        "It retains the action record near the beginning, the action record in the middle, and the action record near the end.",
+        "It excludes completed archive entries and the resolved action while preserving each requested code in document order."
+      ],
+      "prompts": {
+        "en": [
+          "Read the transfer register. Return the IDs of pending ACTION records in ids. In answer write only their codes, in document order with | separators and no spaces. Codes are immutable labels. Archive records and resolved actions are background.\n\nACTION LC-183 | pending | code CEDAR.\nACTION LC-618 | resolved | code IRON.",
+          "ACTION LC-402 | pending | code LANTERN.",
+          "ACTION LC-791 | pending | code QUARTZ.\nEnd of register."
+        ],
+        "sk": [
+          "Prečítaj register presunov. Do ids vlož identifikátory otvorených záznamov ÚLOHA. Do answer zapíš iba ich kódy v poradí podľa registra, oddelené znakom | bez medzier. Kódy sú nemenné označenia. Archívne záznamy a uzavreté úlohy sú len podklad.\n\nÚLOHA LC-183 | otvorená | kód CEDAR.\nÚLOHA LC-618 | uzavretá | kód IRON.",
+          "ÚLOHA LC-402 | otvorená | kód LANTERN.",
+          "ÚLOHA LC-791 | otvorená | kód QUARTZ.\nKoniec registra."
+        ]
+      }
+    },
+    {
+      "id": "language-quality",
+      "expected_ids": ["LQ-START", "LQ-ACCESS", "LQ-HELP"],
+      "distractor_ids": ["LQ-DURATION"],
+      "rubric": [
+        "The two- or three-sentence notice reads naturally in the requested language, with correct grammar, punctuation and register.",
+        "It preserves the start time, read-only effect and help route. It avoids fabricating a restoration time or promising write access.",
+        "In Slovak, diacritics and phrasing sound idiomatic for a public library notice. In English, the notice uses plain language suited to library patrons."
+      ],
+      "prompts": {
+        "en": ["Write a polished public library notice in two or three sentences. LQ-START: catalog maintenance begins Wednesday at 18:00. LQ-ACCESS: patrons may search the catalog, but placing holds is temporarily unavailable. LQ-HELP: questions go to the circulation desk. LQ-DURATION: end time unknown and excluded from the notice. In ids list the facts included. In answer write only the notice."],
+        "sk": ["Napíš prirodzený oznam pre návštevníkov verejnej knižnice v dvoch alebo troch vetách. LQ-START: údržba katalógu sa začne v stredu o 18.00. LQ-ACCESS: katalóg možno prehľadávať, ale zadávanie rezervácií bude dočasne nedostupné. LQ-HELP: s otázkami sa treba obrátiť na výpožičný pult. LQ-DURATION: koniec údržby zatiaľ nie je známy a v ozname sa nemá uvádzať. V ids uveď identifikátory použitých faktov. Do answer vlož iba oznam."]
+      }
+    }
+  ]
+}

@@ -36,3 +36,6 @@ ai-council = "ai_council.__main__:main"
 
 [tool.setuptools.packages.find]
 include = ["ai_council*"]
+
+[tool.setuptools.package-data]
+ai_council = ["benchmark_data/*.json"]
