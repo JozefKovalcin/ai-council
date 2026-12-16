@@ -2,11 +2,15 @@ import json
 from io import BytesIO
 import socket
 import subprocess
+import sys
+from tempfile import TemporaryDirectory
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from ai_council.providers import Codex, Ollama, ProviderError, _codex_result
+from ai_council.providers import (
+    CODEX_DEFAULT_MODEL, MAX_PROVIDER_RESPONSE_BYTES, Codex, Ollama, ProviderError, _codex_result, _execute_codex,
+)
 from ai_council.sessions import SessionCancelled
 
 
@@ -19,6 +23,22 @@ def jsonl(*events):
 
 
 class OllamaTests(unittest.TestCase):
+    def test_health_and_capabilities_use_loopback_metadata_without_generation(self):
+        model = {"model_info": {"general.architecture": "demo", "demo.context_length": 16384}}
+        with patch.object(Ollama, "_request", side_effect=[{"version": "0.40.21"}, {"models": [LOCAL_MODEL]}, model]) as request:
+            ollama = Ollama("demo:8b")
+            health = ollama.health()
+            capabilities = ollama.capabilities()
+        self.assertEqual(health.version, "0.40.21")
+        self.assertIsNone(health.authenticated)
+        self.assertTrue(capabilities.streaming_text)
+        self.assertTrue(capabilities.structured_output)
+        self.assertEqual(capabilities.context_limit, 16384)
+        self.assertEqual(
+            [call.args for call in request.call_args_list],
+            [("GET", "/api/version"), ("GET", "/api/tags"), ("POST", "/api/show", {"model": "demo:8b:local"})],
+        )
+
     def test_models_filter_cloud_names_and_renamed_cloud_models(self):
         models = [
             LOCAL_MODEL,
@@ -56,6 +76,26 @@ class OllamaTests(unittest.TestCase):
         self.assertEqual(result.model, "demo:8b")
         self.assertEqual(result.text, "A proposal")
         self.assertEqual(result.usage, {"eval_count": 12, "eval_duration": 101})
+        self.assertEqual(result.metrics, {"output_tokens": 12, "generation_duration_ns": 101})
+
+    def test_settings_keep_context_and_routing_guards(self):
+        with patch.object(Ollama, "_request", side_effect=[
+            {"models": [LOCAL_MODEL]}, {"done": True, "response": "ok", "model": "demo:8b:local"},
+        ]) as request:
+            ollama = Ollama("demo:8b")
+            self.assertEqual(ollama.max_prompt_bytes, 8192 - 2700)
+            ollama.generate("request", options={"temperature": 0.1, "seed": 12}, keep_alive="5m")
+            body = request.call_args.args[2]
+        self.assertEqual(body["options"], {"num_ctx": 8192, "num_predict": 2048, "temperature": 0.1, "seed": 12})
+        self.assertEqual(body["keep_alive"], "5m")
+        self.assertIs(body["truncate"], False)
+        for kwargs in ({"options": {"num_ctx": 1}}, {"options": {"seed": True}}, {"keep_alive": -1}):
+            with self.subTest(kwargs=kwargs), patch.object(Ollama, "_request") as request:
+                with self.assertRaises(ProviderError) as raised:
+                    ollama.generate("request", **kwargs)
+                self.assertEqual(raised.exception.code, "invalid_input")
+                self.assertEqual(raised.exception.outcome, "not_dispatched")
+                request.assert_not_called()
 
     def test_selects_lowest_supported_reasoning_control(self):
         tagged = {**LOCAL_MODEL, "capabilities": ["completion", "thinking"]}
@@ -162,6 +202,18 @@ class OllamaTests(unittest.TestCase):
         connect.assert_called_once_with("127.0.0.1", 11434, timeout=3)
         connection.close.assert_called_once_with()
         self.assertNotIn("private diagnostic", str(error.exception))
+        self.assertEqual(error.exception.code, "provider_timeout")
+        self.assertEqual(error.exception.outcome, "not_dispatched")
+
+    def test_reported_unavailable_daemon_is_typed_and_redacted(self):
+        with patch("ai_council.providers.http.client.HTTPConnection") as connect:
+            connect.return_value.request.side_effect = ConnectionRefusedError("private diagnostic")
+            with self.assertRaises(ProviderError) as raised:
+                Ollama().health()
+        self.assertEqual(raised.exception.code, "provider_unavailable")
+        self.assertTrue(raised.exception.retryable)
+        self.assertEqual(raised.exception.outcome, "not_dispatched")
+        self.assertNotIn("private diagnostic", str(raised.exception))
 
     def test_rejects_malformed_response_json(self):
         with patch("ai_council.providers.http.client.HTTPConnection") as connect:
@@ -173,6 +225,8 @@ class OllamaTests(unittest.TestCase):
 
 
 class CodexTests(unittest.TestCase):
+    version = subprocess.CompletedProcess([], 0, b"codex-cli 0.172.0\n", b"")
+    authentication = subprocess.CompletedProcess([], 0, b"", b"Logged in using ChatGPT\n")
     completed_turn = jsonl(
         {"type": "item.completed", "item": {"type": "agent_message", "text": "Draft"}},
         {"type": "item.completed", "item": {"type": "agent_message", "text": "Final answer"}},
@@ -180,8 +234,10 @@ class CodexTests(unittest.TestCase):
     )
 
     def setUp(self):
-        scratch = self.enterContext(patch("ai_council.providers.TemporaryDirectory"))
-        scratch.return_value.__enter__.return_value = "mock-scratch-directory"
+        self.enterContext(patch(
+            "ai_council.providers.TemporaryDirectory",
+            side_effect=lambda **kwargs: TemporaryDirectory(dir=Path.cwd(), **kwargs),
+        ))
 
     def test_collects_only_final_text_and_measured_usage(self):
         result = _codex_result(self.completed_turn, b"", 0, "demo-model")
@@ -196,12 +252,27 @@ class CodexTests(unittest.TestCase):
                 with self.assertRaisesRegex(ProviderError, "tool event"):
                     _codex_result(tool + b"\n" + self.completed_turn, b"", 0, None)
 
+    def test_rejects_unknown_top_level_event_or_duplicate_json_key(self):
+        for line, code in (
+            (b'{"type":"unexpected"}', "unsupported_capability"),
+            (b'{"type":"unexpected","type":"thread.started"}', "invalid_output"),
+        ):
+            with self.subTest(line=line), self.assertRaises(ProviderError) as raised:
+                _codex_result(line + b"\n" + self.completed_turn, b"", 0, None)
+            self.assertEqual(raised.exception.code, code)
+
     def test_reports_limit_and_auth_failures_without_raw_diagnostics(self):
-        for raw, error in ((b"usage limit", "usage or rate limit"), (b"401 Unauthorized", "authenticate")):
+        for raw, error, code in (
+            ("usage limit", "usage or rate limit", "provider_quota"),
+            ("401 Unauthorized", "authenticate", "provider_authentication"),
+        ):
+            event = jsonl({"type": "turn.failed", "error": {"message": raw + " private diagnostic detail"}})
             with self.subTest(raw=raw):
                 with self.assertRaisesRegex(ProviderError, error) as raised:
-                    _codex_result(b"", raw + b" private diagnostic detail", 1, None)
+                    _codex_result(event, b"", 1, None)
                 self.assertNotIn("private diagnostic", str(raised.exception))
+                self.assertEqual(raised.exception.code, code)
+                self.assertEqual(raised.exception.outcome, "failed")
 
     def test_does_not_accept_messages_from_an_unfinished_turn(self):
         events = jsonl({"type": "item.completed", "item": {"type": "agent_message", "text": "partial"}})
@@ -209,7 +280,6 @@ class CodexTests(unittest.TestCase):
             _codex_result(events, b"", 0, None)
 
     def test_builds_read_only_command_and_sends_prompt_only_on_stdin(self):
-        authentication = subprocess.CompletedProcess([], 0, b"", b"Logged in using ChatGPT\n")
         completed = subprocess.CompletedProcess([], 0, self.completed_turn, b"")
         credential_variables = {
             "OPENAI_API_KEY": "unused-api-key",
@@ -217,31 +287,102 @@ class CodexTests(unittest.TestCase):
             "OPENAI_BASE_URL": "https://provider.invalid",
         }
         self.enterContext(patch.dict("os.environ", credential_variables))
-        with patch("ai_council.providers.subprocess.run", side_effect=[authentication, completed]) as run:
-            Codex(CODEX_PATH, "demo-model").generate("sample prompt")
-        login_args = run.call_args_list[0].args[0]
+        with (
+            patch("ai_council.providers.subprocess.run", side_effect=[self.version, self.authentication]) as run,
+            patch("ai_council.providers._execute_codex", return_value=completed) as execute,
+        ):
+            result = Codex(CODEX_PATH).generate("sample prompt")
+        self.assertEqual(result.model, CODEX_DEFAULT_MODEL)
+        self.assertEqual(run.call_args_list[0].args[0][-1], "--version")
+        login_args = run.call_args_list[1].args[0]
         self.assertEqual(login_args[-2:], ["login", "status"])
         self.assertNotIn('forced_login_method="chatgpt"', login_args)
-        args, kwargs = run.call_args.args[0], run.call_args.kwargs
-        for flag, value in (("--ask-for-approval", "never"), ("--sandbox", "read-only"), ("--model", "demo-model")):
+        (args, prompt), kwargs = execute.call_args.args, execute.call_args.kwargs
+        for flag, value in (
+            ("--ask-for-approval", "never"), ("--sandbox", "read-only"), ("--model", CODEX_DEFAULT_MODEL),
+        ):
             with self.subTest(flag=flag):
                 self.assertEqual(args[args.index(flag) + 1], value)
         self.assertIn('forced_login_method="chatgpt"', args)
         self.assertIn("--ignore-user-config", args)
+        self.assertIn("--strict-config", args)
         self.assertNotIn("sample prompt", args)
         self.assertEqual(args[-1], "-")
-        self.assertEqual(kwargs["input"], b"sample prompt")
+        self.assertEqual(prompt, b"sample prompt")
         self.assertFalse(kwargs.get("shell", False))
-        self.assertEqual(kwargs["cwd"], "mock-scratch-directory")
-        for call in run.call_args_list:
+        self.assertTrue(Path(kwargs["cwd"]).name.startswith("ai-council-"))
+        for call in [*run.call_args_list, execute.call_args]:
             self.assertTrue(credential_variables.keys().isdisjoint(call.kwargs["env"]))
+
+    def test_rejects_unreviewed_version_before_login_or_generation(self):
+        for raw in (b"codex-cli 0.172.0-alpha.1", b"codex-cli 0.173.0", b"invalid"):
+            version = subprocess.CompletedProcess([], 0, raw, b"private diagnostic")
+            with (
+                self.subTest(raw=raw),
+                patch("ai_council.providers.subprocess.run", return_value=version) as run,
+                patch("ai_council.providers._execute_codex") as execute,
+                self.assertRaises(ProviderError) as raised,
+            ):
+                Codex(CODEX_PATH).generate("sample prompt")
+            self.assertEqual(raised.exception.code, "unsupported_capability")
+            self.assertEqual(raised.exception.outcome, "not_dispatched")
+            self.assertNotIn("private diagnostic", str(raised.exception))
+            self.assertEqual(run.call_args.args[0][-1], "--version")
+            run.assert_called_once()
+            execute.assert_not_called()
+
+    def test_rejects_unreviewed_models_without_running_preflight(self):
+        with patch("ai_council.providers.subprocess.run") as run:
+            for model in ("gpt-6.3-astra", "gpt-6.3", "default", ""):
+                with self.subTest(model=model), self.assertRaises(ProviderError) as raised:
+                    Codex(CODEX_PATH, model)
+                self.assertEqual(raised.exception.code, "unsupported_capability")
+            run.assert_not_called()
+
+    def test_health_uses_only_prompt_free_version_and_login_checks(self):
+        with (
+            patch("ai_council.providers.subprocess.run", side_effect=[self.version, self.authentication]) as run,
+            patch("ai_council.providers._execute_codex") as execute,
+        ):
+            codex = Codex(CODEX_PATH)
+            health = codex.health()
+        self.assertEqual(health.version, "0.172.0")
+        self.assertTrue(health.authenticated)
+        self.assertEqual(codex.models(), [{"name": CODEX_DEFAULT_MODEL}])
+        self.assertFalse(codex.capabilities().streaming_text)
+        self.assertTrue(codex.capabilities().structured_output)
+        self.assertEqual(run.call_count, 2)
+        execute.assert_not_called()
+
+    def test_passes_a_structured_schema_file_and_only_emits_final_text(self):
+        schema = {"type": "object", "additionalProperties": False}
+        seen = []
+
+        def finish(args, prompt, **_kwargs):
+            self.assertEqual(prompt, b"sample prompt")
+            path = Path(args[args.index("--output-schema") + 1])
+            self.assertEqual(json.loads(path.read_bytes()), schema)
+            return subprocess.CompletedProcess(args, 0, self.completed_turn, b"")
+
+        with (
+            patch("ai_council.providers.subprocess.run", side_effect=[self.version, self.authentication]),
+            patch("ai_council.providers._execute_codex", side_effect=finish),
+        ):
+            Codex(CODEX_PATH).generate("sample prompt", format_schema=schema, on_text=seen.append)
+        self.assertEqual(seen, ["Final answer"])
 
     def test_rejects_api_key_login_before_exec(self):
         authentication = subprocess.CompletedProcess([], 0, b"Logged in using an API key\n", b"")
-        with patch("ai_council.providers.subprocess.run", return_value=authentication) as run:
-            with self.assertRaisesRegex(ProviderError, "ChatGPT"):
+        with (
+            patch("ai_council.providers.subprocess.run", side_effect=[self.version, authentication]) as run,
+            patch("ai_council.providers._execute_codex") as execute,
+        ):
+            with self.assertRaisesRegex(ProviderError, "ChatGPT") as raised:
                 Codex(CODEX_PATH).generate("sample prompt")
-        run.assert_called_once()
+        self.assertEqual(raised.exception.code, "provider_authentication")
+        self.assertEqual(raised.exception.outcome, "not_dispatched")
+        self.assertEqual(run.call_count, 2)
+        execute.assert_not_called()
 
     def test_cancellation_during_login_check_prevents_exec(self):
         cancelled = False
@@ -255,17 +396,29 @@ class CodexTests(unittest.TestCase):
             cancelled = True
             return subprocess.CompletedProcess([], 0, b"Logged in using ChatGPT\n", b"")
 
-        with patch("ai_council.providers.subprocess.run", side_effect=login) as run:
+        with (
+            patch.object(Codex, "_policy_version", return_value="0.172.0"),
+            patch("ai_council.providers.subprocess.run", side_effect=login) as run,
+            patch("ai_council.providers._execute_codex") as execute,
+        ):
             with self.assertRaises(SessionCancelled):
                 Codex(CODEX_PATH, check_cancelled=check_cancelled).generate("approved prompt")
             run.assert_called_once()
             self.assertEqual(run.call_args.args[0][-2:], ["login", "status"])
             self.assertNotIn("input", run.call_args.kwargs)
+            execute.assert_not_called()
 
-    def test_reports_exec_deadline_without_raw_diagnostics(self):
-        authentication = subprocess.CompletedProcess([], 0, b"", b"Logged in using ChatGPT\n")
-        expired = subprocess.TimeoutExpired(["codex"], 3, stderr=b"private diagnostic detail")
-        with patch("ai_council.providers.subprocess.run", side_effect=[authentication, expired]):
-            with self.assertRaisesRegex(ProviderError, r"exceeded its 3s deadline") as raised:
-                Codex(CODEX_PATH, timeout=3).generate("sample prompt")
-        self.assertNotIn("private diagnostic", str(raised.exception))
+    def test_exec_transport_uses_stdin_and_bounds_output_and_time(self):
+        with TemporaryDirectory(dir=Path.cwd()) as directory:
+            def execute(script, timeout=5):
+                return _execute_codex([sys.executable, "-c", script], b"sample", cwd=directory, env=None, timeout=timeout)
+
+            result = execute("import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())")
+            self.assertEqual(result.stdout, b"sample")
+            with self.assertRaises(ProviderError) as oversized:
+                execute(f"import sys; sys.stderr.buffer.write(b'x' * {MAX_PROVIDER_RESPONSE_BYTES + 1})")
+            self.assertEqual(oversized.exception.code, "invalid_output")
+            with self.assertRaises(ProviderError) as expired:
+                execute("import time; time.sleep(2)", timeout=0.1)
+            self.assertEqual(expired.exception.code, "provider_timeout")
+            self.assertEqual(expired.exception.outcome, "ambiguous")
