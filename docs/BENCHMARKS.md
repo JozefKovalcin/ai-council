@@ -65,3 +65,89 @@ The repeat completed on all five models. Each returned valid JSON and the exact 
 | Qwen 3.5 9B | GPU | 7.86 | 8.05 | 348.98 | 67.98 | 11.85 | 16.21 | 24.11% |
 
 Raw results and samples are retained locally under `.council-local`, `.council-local/benchmark-retry`, and `.council-local/benchmark-8k-repeat`.
+
+## Quality benchmark preparation
+
+The [quality dataset](../ai_council/benchmark_data/README.md) contains 12 synthetic cases in English and Slovak. Use `quality-benchmark` from the repository root with the project virtual environment active. Start with one installed tag and one case. Reserve the host for benchmarking while any timed trial is active.
+
+```powershell
+New-Item -ItemType Directory -Force .council-local | Out-Null
+python -m ai_council models
+python -m ai_council quality-benchmark --model gemma4:12b --context 8192 --fixture logical-reasoning --locale en --warm > .council-local/quality-reasoning.json
+python -m ai_council quality-benchmark --model gemma4:12b --context 16384 --fixture long-context --locale sk --distractor-rows 128 > .council-local/quality-context.json
+```
+
+The commands above are reproduction steps for a host with a reachable Ollama daemon. Repeat `--model`, `--fixture` or `--locale` to select more entries. Omitting fixture and locale filters selects the full bilingual suite. Run the quality harness separately at 4096, 8192 and 16384. The existing operational measurement script remains the guarded route for 32768. Its lower-tier residency requirements and VRAM headroom guard still apply.
+
+The quality report includes a run ID, raw trial IDs, suite version, case, locale, archive row count, exact prompt hash, model digest and quantization from the local inventory, engine version, and separate requested and observed context sizes. It records the timeout and requests temperature 0, seed 42, and a 120-second keep-alive. A cold trial starts with an empty list from Ollama's running-models endpoint. This definition allows operating-system file caching. With `--warm`, the harness repeats the same case after observing the same model loaded at the requested context. Each pair releases its model before the next pair. A missing model, unconfirmed warm state and exceeded adapter byte budget produce explicit skipped rows.
+
+The archive row count controls the synthetic input size. The adapter's byte guard bounds the input and may reject prompts before dispatch. Compare context coverage using the provider-reported input token count for each successful trial. Unknown counts remain null. Prompt bytes and configured context are independent report fields. The prompt specifies JSON, and the runner streams the unconstrained response to measure whether a model follows that instruction. Generation completion, deterministic quality checks, and pending human review are recorded independently. Mask model labels before applying the human rubric to the saved answers.
+
+The report records provider timing, throughput and Ollama's post-generation placement when those observations are available. Peak dedicated VRAM, system RAM, GPU utilization and driver fields remain null in the quality harness. The PowerShell hardware sampler above collects those peaks for the operational benchmark. Report the sampler window, observed adapter and driver independently when adding hardware observations to future quality trials. Leave unsupported counters unknown.
+
+### December 16 local quality trials
+
+Ollama 0.40.21 completed 42 generations from 13:15:10 to 13:21:58 UTC, with 21 cold and 21 warm runs and zero cloud attempts. All 42 observed context sizes matched their requested tiers. The four reports recorded the installed model digests and quantizations, with no digest changes between reports for the same tag. The matrix covers three of 12 cases and four of 24 fixture-language combinations.
+
+| Report in `.council-local` | Run ID | Fixture, locale and requested context | Completed | Valid JSON and shape | Deterministic passes |
+| --- | --- | --- | ---: | ---: | ---: |
+| `t07-quality-gemma-en-8192.json` | `e55065b945f44a4988400ca9c80e722a` | Logical reasoning, EN, 8192 | 2 | 0 | 0 |
+| `t07-quality-json-bilingual-8192.json` | `07ed2058c0f34ac4818aba8d24a0d56e` | Structured JSON, SK and EN, 8192 | 20 | 14 | 12 |
+| `t07-quality-json-sk-4096.json` | `c8339649f7ea494dbd4bed409403943b` | Structured JSON, SK, 4096 | 10 | 6 | 6 |
+| `t07-quality-long-sk-16384.json` | `073a741424544beaaea993969e83b29a` | Long context, SK, 16384 | 10 | 6 | 4 |
+
+Trial IDs append `-0001`, `-0002`, and so on to the run ID in report order. Each cold/warm pair had the same deterministic outcome. All 42 generations await human review.
+
+| Model | Quantization | Cold / warm | Matched context trials at 4096 / 8192 / 16384 | Ollama placement | Valid JSON and shape | Deterministic passes | SK long-context input tokens |
+| --- | --- | ---: | ---: | --- | ---: | ---: | ---: |
+| `gemma4:12b` | Q4_K_M | 5 / 5 | 2 / 6 / 2 | GPU | 0 / 10 | 0 / 10 | 4076 |
+| `gpt-oss:20b` | MXFP4 | 4 / 4 | 2 / 4 / 2 | GPU | 2 / 8 | 2 / 8 | 3489 |
+| `mimo-v2.6:9b` | Q4_K_M | 4 / 4 | 2 / 4 / 2 | GPU | 8 / 8 | 6 / 8 | 4082 |
+| `qwen3.8:27b` | Q4_K_M | 4 / 4 | 2 / 4 / 2 | GPU + CPU | 8 / 8 | 8 / 8 | 4085 |
+| `qwen3.5:9b` | Q4_K_M | 4 / 4 | 2 / 4 / 2 | GPU | 8 / 8 | 6 / 8 | 4085 |
+
+Input counts ranged from 183 to 235 at 4096 and 115 to 235 at 8192. At 16384, the 128-row prompt occupied 3489–4085 provider-reported input tokens, or 21–25% of the observed context. The runs establish coverage for these prompts and leave near-capacity quality and repeatability open. No quality trial requested 32768.
+
+The next table uses the same Slovak structured-JSON fixture at 8192 for each tag. Values are cold / warm for a single pair. First response timing starts at request dispatch and ends at the first visible response token. GPT-OSS reported a first stream token at 16.214 / 0.048 seconds before the visible response at 16.475 / 0.309 seconds. Ollama recorded zero cached input tokens for every cold request and a positive cache count for every warm request. The warm prompt rates include cached tokens in the numerator.
+
+| Model | Trial suffixes | Load s | First response s | Wall s | Prompt tok/s | Gen tok/s |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `gpt-oss:20b` | `0009` / `0010` | 14.345 / 0.008 | 16.475 / 0.309 | 17.050 / 0.743 | 127.81 / 18163.55 | 131.97 / 130.85 |
+| `gemma4:12b` | `0017` / `0018` | 9.069 / 0.004 | 9.249 / 0.076 | 9.784 / 0.595 | 1140.91 / 2686.95 | 130.31 / 130.75 |
+| `qwen3.8:27b` | `0013` / `0014` | 17.541 / 0.008 | 18.768 / 0.197 | 21.460 / 2.179 | 155.43 / 1094.63 | 21.80 / 29.02 |
+| `mimo-v2.6:9b` | `0005` / `0006` | 6.763 / 0.008 | 6.879 / 0.053 | 7.498 / 0.512 | 1636.37 / 6490.09 | 96.78 / 97.19 |
+| `qwen3.5:9b` | `0001` / `0002` | 10.319 / 0.010 | 10.602 / 0.040 | 11.404 / 0.655 | 723.41 / 6727.98 | 82.10 / 88.81 |
+
+The quality artifacts report Ollama placement and post-generation resident bytes. They have no driver version, peak dedicated VRAM, peak system RAM, or GPU engine utilization. The historical December 5 telemetry windows do not overlap these trials. Operational samples from December 16 must also be matched to the trial timestamps before publishing peaks.
+
+### December 16 operational sweep
+
+The `.council-local/t07-hardware-20261216/benchmark.json` report records 20 planned trials with the schema-constrained `mandatory_requirements_v1` fixture. All 19 dispatched trials generated valid JSON at the requested context. Fifteen matched all three reference IDs. The 32768 guard skipped `qwen3.8:27b` because its 8192 and 16384 runs had split GPU/CPU placement. The report marks the full matrix incomplete. Ollama reported GPU placement for every completed trial of the other four models. The fixture used 57–115 input tokens.
+
+The accompanying `hardware-samples.json` records 204 samples from 13:23:13.352 to 13:26:48.519 UTC, with a median spacing of 1.057 seconds. The table joins each trial to samples whose UTC millisecond timestamps fall within its recorded start and finish. The VRAM and engine peaks come from the active adapter instance `luid_0x00000000_0x00011aa3_phys_0`. That instance accounted for the multi-GiB dedicated allocation and all positive Ollama engine readings. The artifact has no adapter-to-device-name map. Dedicated usage includes other processes, and RAM is system-wide. Engine values are the busiest sampled Ollama engine, with 4–16 engine observations per completed trial. A peak of 0.00% means the sampler found no nonzero reading in that window. The short generation segments can occur between samples.
+
+| Model | Context | Samples | Load s | First response s | Wall s | Prompt tok/s | Gen tok/s | Peak VRAM GiB | Peak RAM GiB | Peak engine % | IDs match |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `qwen3.5:9b` | 4096 | 7 | 7.22 | 7.82 | 8.11 | 100.60 | 89.85 | 8.50 | 19.22 | 1.21 | Yes |
+| `qwen3.5:9b` | 8192 | 6 | 6.46 | 6.58 | 6.80 | 591.13 | 94.43 | 8.33 | 18.68 | 1.22 | No |
+| `qwen3.5:9b` | 16384 | 7 | 6.77 | 6.87 | 7.23 | 635.93 | 91.75 | 8.51 | 18.68 | 2.19 | No |
+| `qwen3.5:9b` | 32768 | 6 | 6.69 | 6.79 | 7.27 | 651.32 | 80.64 | 9.05 | 18.61 | 4.18 | Yes |
+| `mimo-v2.6:9b` | 4096 | 7 | 7.22 | 7.32 | 7.63 | 563.93 | 88.34 | 8.26 | 18.45 | 2.35 | No |
+| `mimo-v2.6:9b` | 8192 | 7 | 6.90 | 7.00 | 7.31 | 567.71 | 85.10 | 8.36 | 19.33 | 1.28 | Yes |
+| `mimo-v2.6:9b` | 16384 | 6 | 6.48 | 6.58 | 6.91 | 583.81 | 72.96 | 7.36 | 18.39 | 0.00 | Yes |
+| `mimo-v2.6:9b` | 32768 | 7 | 6.68 | 6.78 | 7.06 | 627.64 | 96.77 | 9.30 | 18.61 | 24.00 | No |
+| `gemma4:12b` | 4096 | 9 | 9.10 | 9.22 | 9.45 | 533.03 | 141.17 | 10.50 | 21.16 | 3.59 | Yes |
+| `gemma4:12b` | 8192 | 9 | 9.24 | 9.37 | 9.61 | 509.99 | 140.93 | 10.95 | 21.26 | 6.48 | Yes |
+| `gemma4:12b` | 16384 | 9 | 8.51 | 8.63 | 8.86 | 529.78 | 138.72 | 11.51 | 21.35 | 6.23 | Yes |
+| `gemma4:12b` | 32768 | 9 | 8.65 | 8.79 | 9.10 | 532.22 | 143.59 | 11.61 | 21.31 | 3.82 | Yes |
+| `gpt-oss:20b` | 4096 | 11 | 11.46 | 11.89 | 12.10 | 1303.34 | 128.97 | 14.27 | 26.41 | 1.90 | Yes |
+| `gpt-oss:20b` | 8192 | 13 | 13.08 | 13.42 | 13.69 | 1241.44 | 124.65 | 14.90 | 26.51 | 1.93 | Yes |
+| `gpt-oss:20b` | 16384 | 12 | 12.30 | 12.78 | 12.98 | 1367.09 | 125.26 | 14.32 | 26.44 | 0.00 | Yes |
+| `gpt-oss:20b` | 32768 | 12 | 12.27 | 12.61 | 12.83 | 1370.06 | 124.46 | 14.18 | 26.10 | 0.00 | Yes |
+| `qwen3.8:27b` | 4096 | 18 | 17.23 | 17.91 | 19.04 | 90.41 | 29.79 | 15.41 | 30.56 | 16.99 | Yes |
+| `qwen3.8:27b` | 8192 | 17 | 16.52 | 17.16 | 18.35 | 95.92 | 28.24 | 15.44 | 29.97 | 28.22 | Yes |
+| `qwen3.8:27b` | 16384 | 17 | 15.77 | 16.48 | 17.75 | 85.06 | 26.00 | 15.26 | 30.11 | 21.66 | Yes |
+
+The sampler captured dedicated adapter bytes, busiest sampled Ollama engine percentage, and system RAM. Its JSON does not identify whether each RAM sample came from Available Bytes or the operating system fallback. Shared GPU memory, per-process VRAM, CPU utilization, and driver and backend versions are absent from this capture. Placement is an Ollama observation. The December 5 driver and backend inventory is documented separately in [Hardware compatibility](HARDWARE_COMPATIBILITY.md).
+
+T07 remains open for near-capacity quality trials, the remaining fixture and locale combinations, independent cold/warm repetitions, and blinded review. The Codex and hybrid comparison requires explicit cloud authorization.

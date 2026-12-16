@@ -1,5 +1,8 @@
+from hashlib import sha256
 import json
+import re
 from time import monotonic, time_ns
+from uuid import uuid4
 
 from .providers import Ollama, ProviderError
 
@@ -18,6 +21,9 @@ _PROMPT = (
     "It must use read-only access (read_only). Dark theme (theme) is optional."
 )
 _CONTEXTS = {4096, 8192, 16384, 32768}
+_DIGEST = re.compile(r"(?:sha256:)?([a-fA-F0-9]{64})")
+_QUANTIZATION = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,31}")
+_ENGINE_VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.-]+)*")
 
 
 def _check_requirements(text: str) -> tuple[bool, bool]:
@@ -87,22 +93,83 @@ def _fits_32k(results: dict, capacity: int | None) -> bool:
     return projected + (1 << 30) <= capacity
 
 
+def _model_provenance(record):
+    digest = record.get("digest")
+    match = _DIGEST.fullmatch(digest) if isinstance(digest, str) else None
+    details = record.get("details")
+    quantization = details.get("quantization_level") if isinstance(details, dict) else None
+    return {
+        "digest": match[1].lower() if match else None,
+        "quantization": quantization
+        if isinstance(quantization, str) and _QUANTIZATION.fullmatch(quantization) else None,
+    }
+
+
+def _read_provenance(client, models):
+    try:
+        version = client.health().version
+    except ProviderError:
+        version = None
+    if not isinstance(version, str) or len(version) > 64 or not _ENGINE_VERSION.fullmatch(version):
+        version = None
+    try:
+        inventory = client.models()
+    except ProviderError:
+        inventory = []
+    return version, {
+        record["name"]: _model_provenance(record) for record in inventory if record["name"] in models
+    }
+
+
+def _trial_provenance(model, loaded, inventory):
+    aliases = (model, f"{model}:local")
+    matching = []
+    for record in loaded:
+        identifiers = (record.get("name"), record.get("model"))
+        if any(value in aliases for value in identifiers) and all(
+            value is None or value in aliases for value in identifiers
+        ):
+            matching.append(record)
+    observed = _model_provenance(matching[0] if len(matching) == 1 else {})
+    installed = inventory.get(model, {})
+    # Inventory quantization describes this resident model only if the digests agree.
+    quantization = observed["quantization"]
+    if quantization is None and observed["digest"] and observed["digest"] == installed.get("digest"):
+        quantization = installed["quantization"]
+    return {"model_digest": observed["digest"], "model_quantization": quantization}
+
+
 def benchmark(
     models: list[str], contexts: list[int], timeout: int, *, vram_capacity_bytes: int | None = None,
 ) -> dict:
     if not models or not contexts or any(context not in _CONTEXTS for context in contexts):
         raise ValueError("Select local models and benchmark contexts of 4096, 8192, 16384, or 32768.")
+    selected_models = dict.fromkeys(models)
+    run_id = uuid4().hex
     runs = []
-    report = {"fixture": "mandatory_requirements_v1", "runs": runs, "complete": False}
-    for model in dict.fromkeys(models):
+    provenance_checked = False
+    report = {
+        "fixture": "mandatory_requirements_v1", "runs": runs, "complete": False,
+        "run_id": run_id, "engine_version": None, "models": {},
+        "prompt_sha256": sha256(_PROMPT.encode("utf-8")).hexdigest(),
+        # Match the schema serialization used inside the adapter's JSON request.
+        "schema_sha256": sha256(json.dumps(_SCHEMA).encode("utf-8")).hexdigest(),
+    }
+    for model in selected_models:
         model_results = {}
         for context in sorted(set(contexts)):
-            run = {"model": model, "requested_context": context}
+            run = {
+                "model": model, "requested_context": context, "trial_id": f"{run_id}-{len(runs) + 1:04d}",
+                "model_digest": None, "model_quantization": None,
+            }
             runs.append(run)
             if context == 32768 and not _fits_32k(model_results, vram_capacity_bytes):
                 run.update(status="skipped", error="32K requires supplied VRAM capacity and 8K/16K GPU residency with projected headroom.")
                 continue
             client = Ollama(model, timeout, context=context)
+            if not provenance_checked:
+                report["engine_version"], report["models"] = _read_provenance(client, selected_models)
+                provenance_checked = True
             try:
                 if client.running_models():
                     raise ProviderError("An Ollama model is already loaded. Wait for it to unload before benchmarking.")
@@ -116,7 +183,8 @@ def benchmark(
             try:
                 generation = client.generate(_PROMPT, format_schema=_SCHEMA)
                 wall_ms = round((monotonic() - started) * 1000, 3)
-                resident = _residency(model, client.running_models())
+                loaded = client.running_models()
+                resident = _residency(model, loaded)
                 schema_valid, requirements_match = _check_requirements(generation.text)
                 usage = generation.usage
                 run.update(
@@ -127,7 +195,7 @@ def benchmark(
                     prompt_tokens_per_second=_rate(usage, "prompt_eval_count", "prompt_eval_duration"),
                     generation_tokens_per_second=_rate(usage, "eval_count", "eval_duration"),
                     schema_valid=schema_valid, requirements_match=requirements_match,
-                    usage=usage, **resident,
+                    usage=usage, **resident, **_trial_provenance(model, loaded, report["models"]),
                 )
                 model_results[context] = run
             except ProviderError as error:
