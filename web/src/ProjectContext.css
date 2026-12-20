@@ -1,0 +1,23 @@
+.context-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .85rem; align-items: start; }
+.context-body { display: grid; gap: .65rem; padding: .8rem 1rem; }
+.context-fields { display: grid; min-width: 0; gap: .6rem; }
+.context-fields label { display: grid; gap: .3rem; font-size: .88rem; font-weight: 650; }
+.context-fields input, .context-fields select, .context-fields textarea {
+  width: 100%; min-width: 0; padding: .4rem .55rem; background: var(--page); color: var(--ink);
+  border: 1px solid var(--control-line); border-radius: .35rem;
+}
+.context-fields textarea { resize: vertical; }
+.context-fields .button { justify-self: start; }
+.context-row { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
+.context-tree { max-height: 23rem; overflow: auto; }
+.context-tree li, .context-selection li { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; justify-content: space-between; border-top: 1px solid var(--line); padding: .35rem 0; }
+.context-directory { text-align: left; text-decoration: underline; font-weight: 650; color: var(--accent); }
+.context-tree small, .context-preview-item small { color: var(--muted); }
+.context-manual { padding-top: .55rem; border-top: 1px solid var(--line); }
+.context-preview-item pre { max-height: 16rem; overflow: auto; margin: .25rem 0; padding: .55rem; background: var(--page); border: 1px solid var(--line); }
+.context-picker { display: grid; gap: .3rem; }
+.context-body a { color: var(--accent); text-decoration: underline; }
+
+@media (max-width: 840px) {
+  .context-grid { grid-template-columns: minmax(0, 1fr); }
+}

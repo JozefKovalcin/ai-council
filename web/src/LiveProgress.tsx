@@ -6,14 +6,18 @@ type Preview = {
   text: string
   elapsed_seconds: number
   cancelling: boolean
+  pausing: boolean
   cancellable: boolean
   cloud_review: boolean
 }
 
-export function LiveProgress({ id, stages }: { id: string; stages: Record<string, string> }) {
+export function LiveProgress({ id, stages, pausing: savedPausing }: {
+  id: string; stages: Record<string, string>; pausing: boolean
+}) {
   const [preview, setPreview] = useState<Preview>()
   const [requesting, setRequesting] = useState(false)
   const [cancelRequested, setCancelRequested] = useState(false)
+  const [pauseRequested, setPauseRequested] = useState(false)
   const [finished, setFinished] = useState(false)
   const [error, setError] = useState('')
 
@@ -28,39 +32,46 @@ export function LiveProgress({ id, stages }: { id: string; stages: Record<string
     return () => stream.close()
   }, [id])
 
-  async function cancel() {
+  async function requestAction(action: 'pause' | 'cancel') {
     setRequesting(true)
     setError('')
     try {
-      const response = await fetch(`/api/sessions/${id}/cancel`, { method: 'POST' })
-      if (response.status === 202) setCancelRequested(true)
-      else if (response.status === 409) setError('This session is no longer cancellable. Refresh to see its status.')
-      else setError('Could not request cancellation.')
+      const response = await fetch(`/api/sessions/${id}/${action}`, { method: 'POST' })
+      if (response.status === 202) {
+        if (action === 'pause') setPauseRequested(true)
+        else setCancelRequested(true)
+      } else if (response.status === 409) {
+        setError(`This session cannot ${action === 'pause' ? 'pause' : 'be cancelled'} in its current state.`)
+      } else setError(action === 'pause' ? 'Could not request a pause.' : 'Could not request cancellation.')
     } catch {
-      setError('The cancellation response was lost. Check the session status before retrying.')
+      setError('The request response was lost. Check the session status before retrying.')
     } finally {
       setRequesting(false)
     }
   }
 
   const cancelling = cancelRequested || preview?.cancelling
+  const pausing = savedPausing || pauseRequested || preview?.pausing
+  const actionsDisabled = requesting || cancelling || finished || preview?.cancellable === false
   const stage = preview?.stage
 
   return (
     <section className="sheet live-sheet" aria-labelledby="live-title">
       <header className="section-heading">
         <h3 id="live-title">Live progress</h3>
-        <button type="button" className="button" onClick={() => void cancel()}
-          disabled={requesting || cancelling || finished || preview?.cancellable === false}>
-          Cancel session
-        </button>
+        <div className="session-actions">
+          <button type="button" className="button quiet" onClick={() => void requestAction('pause')}
+            disabled={actionsDisabled || pausing}>Pause session</button>
+          <button type="button" className="button" onClick={() => void requestAction('cancel')}
+            disabled={actionsDisabled}>Cancel session</button>
+        </div>
       </header>
       <div className="live-body">
         <p className="live-status" role="status">
-          {cancelling ? 'Cancellation requested.' : (stage ? stages[stage] ?? stage : 'Session in progress.')}
+          {cancelling ? 'Cancellation requested.' : (pausing ? 'Pausing at the next saved stage.' : (stage ? stages[stage] ?? stage : 'Session in progress.'))}
         </p>
         {preview && <p className="form-note">Elapsed {preview.elapsed_seconds} s</p>}
-        {preview?.cloud_review && stage && !cancelling && (
+        {preview?.cloud_review && stage && !cancelling && !pausing && (
           <CloudReview key={stage} session={id} stage={stage} elapsed={preview.elapsed_seconds} />
         )}
         {preview?.text && !cancelling && (

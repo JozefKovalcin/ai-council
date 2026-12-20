@@ -30,6 +30,34 @@ class EvidenceTests(unittest.TestCase):
     def attach(self, registry, requirement="R001"):
         return registry.add_file(self.session, 1, requirement, "example.txt", 2, 2)
 
+    def test_typed_references_and_claims_preserve_provenance_and_recheck_drift(self):
+        with open_store(self.database, project_root=self.root) as store:
+            registry = store.evidence
+            refs = []
+            for kind in ("file", "test", "command", "document"):
+                refs.append(registry.add_file(self.session, 1, "R001", "example.txt", 2, 2, kind=kind, label="Saved result"))
+            with self.assertRaisesRegex(ValueError, "Approve"):
+                registry.add_file(self.session, 1, "R001", "example.txt", 1, 2, kind="external",
+                                  label="Saved manual", locator="https://example.test/manual")
+            with self.assertRaisesRegex(ValueError, "HTTPS"):
+                registry.add_file(self.session, 1, "R001", "example.txt", 1, 2, kind="external",
+                                  label="Saved manual", locator="https://secret@example.test/manual", external_approved=True)
+            refs.append(registry.add_file(self.session, 1, "R001", "example.txt", 1, 2, kind="external",
+                                          label="Saved manual", locator="https://example.test/manual", external_approved=True))
+            with self.assertRaisesRegex(ValueError, "current evidence"):
+                registry.add_claim(self.session, 1, "R001", "An unsupported fact.", "verified", [])
+            for classification in ("verified", "supported_inference", "assumption", "unverified", "contradicted"):
+                registry.add_claim(self.session, 1, "R001", "A saved claim.", classification, refs)
+            report = registry.report(self.session)
+            self.assertEqual([item["kind"] for item in report["evidence"]], ["file", "test", "command", "document", "external"])
+            self.assertEqual(report["evidence"][-1]["locator"], "https://example.test/manual")
+            self.assertEqual(report["requirements"][0]["verification_status"], "pending")
+            self.source.write_bytes(b"new facts\r\nnew result\r\n")
+            drift = registry.report(self.session)
+            self.assertEqual([claim["effective_classification"] for claim in drift["claims"]],
+                             ["unverified", "unverified", "assumption", "unverified", "unverified"])
+            self.assertEqual(drift["claims"][0]["classification"], "verified")
+
     def test_file_fingerprint_and_line_range_are_persisted_without_excerpts(self):
         with open_store(self.database, project_root=self.root) as store:
             evidence_id = self.attach(store.evidence)
@@ -163,6 +191,11 @@ class EvidenceTests(unittest.TestCase):
         with sqlite3.connect(self.database) as conn:
             previous = conn.execute("SELECT * FROM requirement_versions").fetchall()
             conn.executescript("""
+                DROP TABLE local_attempts;
+                DROP TABLE session_contexts; DROP TABLE project_contexts;
+                DROP TABLE session_agent_catalog; DROP TABLE agent_catalog;
+                DROP TABLE evidence_sources; DROP TABLE evidence_claims;
+                DROP TABLE workflow_events; DROP TABLE execution_state;
                 DROP TABLE cloud_attempts; DROP TABLE cloud_runs;
                 DROP TABLE verification_events; DROP TABLE file_evidence;
                 ALTER TABLE sessions DROP COLUMN workflow_version;

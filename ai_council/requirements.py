@@ -89,7 +89,8 @@ def extract_requirements(task, provider):
 
 
 def revise_entries(entries, *, requirement_id=None, addition=None, interpretation=None,
-                   priority=None, acceptance_criterion=None, status=None):
+                   priority=None, acceptance_criterion=None, status=None, conflict_with=None,
+                   conflict_action=None, conflict_note=None):
     if (requirement_id is None) == (addition is None):
         raise ValueError("Choose one requirement ID or add new requirement text.")
     updated = list(entries)
@@ -114,6 +115,29 @@ def revise_entries(entries, *, requirement_id=None, addition=None, interpretatio
         if status not in REVIEW_STATUSES:
             raise ValueError("Invalid requirement review status.")
         changed["verification_status"] = status
+    if any(value is not None for value in (conflict_with, conflict_action, conflict_note)):
+        if conflict_action not in ("add", "resolve") or conflict_with == changed["id"]:
+            raise ValueError("Select another requirement and a conflict action.")
+        other_index = next((position for position, entry in enumerate(updated) if entry["id"] == conflict_with), None)
+        if other_index is None:
+            raise ValueError("Conflicting requirement ID not found.")
+        other = dict(updated[other_index])
+        note = _bounded_text(conflict_note)
+        for entry, counterpart in ((changed, other), (other, changed)):
+            conflicts = list(entry["conflicts"])
+            existing = next((item for item in conflicts if item["requirement_id"] == counterpart["id"]), None)
+            if conflict_action == "resolve":
+                if existing is None or existing["status"] != "open":
+                    raise ValueError("Only an open conflict can be resolved.")
+                conflicts[conflicts.index(existing)] = {**existing, "status": "resolved", "resolution": note}
+            else:
+                if existing is not None and existing["status"] == "open":
+                    raise ValueError("This conflict is already open.")
+                if existing is not None:
+                    conflicts.remove(existing)
+                conflicts.append({"requirement_id": counterpart["id"], "status": "open", "note": note})
+            entry["conflicts"] = conflicts
+        updated[other_index] = other
     if addition is None and changed == original:
         raise ValueError("No requirement changes were supplied.")
     updated[index] = changed

@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 
 from ai_council.local_runs import LiveRun, LocalRuns
 from ai_council.providers import Generation, ProviderError
-from ai_council.sessions import SessionStore, open_store
+from ai_council.sessions import SCHEMA_VERSION, SessionStore, open_store
 from ai_council.web import create_app
 from ai_council.workflow import run_council
 from ai_council.workload import local_workload
@@ -111,6 +111,14 @@ class RunApiTests(unittest.TestCase):
         self.assertEqual(result["status"], "complete")
         self.assertEqual(result["final"], "Validate the CSV locally.")
         self.assertEqual(result["final_verification"]["status"], "covered")
+        self.assertEqual(result["local_budget"], {"limit": 7, "charged": 4, "remaining": 3, "recorded": 4})
+        report = self.client.get(location + "/export").json()
+        self.assertEqual(report["local_usage"]["charged"], 4)
+        self.assertEqual({attempt["outcome"] for attempt in report["local_usage"]["attempts"]}, {"succeeded"})
+        self.assertEqual(
+            [step["local_attempt_id"] for step in report["steps"] if step["provider"] == "ollama"],
+            [attempt["id"] for attempt in report["local_usage"]["attempts"]],
+        )
         with open_store(self.database) as store:
             self.assertIsNone(store.get(session_id)["cloud_usage"])
 
@@ -170,7 +178,7 @@ class RunApiTests(unittest.TestCase):
 
     def test_submit_does_not_change_foreign_database_at_the_current_schema_version(self):
         with closing(sqlite3.connect(self.database)) as db, db:
-            db.execute("PRAGMA user_version=5")
+            db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             db.execute("CREATE TABLE sessions (status TEXT NOT NULL)")
             db.execute("INSERT INTO sessions VALUES ('running')")
         original = self.database.read_bytes()
@@ -277,13 +285,13 @@ class RunApiTests(unittest.TestCase):
         terminal_write = SessionStore._set_terminal_state
         writes = []
 
-        def lock_once(store, session_id, status, detail):
+        def lock_once(store, session_id, status, detail, *, owner):
             writes.append(status)
             if len(writes) == 1:
                 error = sqlite3.OperationalError("database is locked")
                 error.sqlite_errorcode = sqlite3.SQLITE_BUSY
                 raise error
-            terminal_write(store, session_id, status, detail)
+            terminal_write(store, session_id, status, detail, owner=owner)
 
         with patch.object(SessionStore, "_set_terminal_state", lock_once):
             location = self.start().headers["location"]
@@ -320,7 +328,8 @@ class RunApiTests(unittest.TestCase):
         with local_workload(self.database.with_suffix(".lock")), open_store(self.database) as store:
             store.mark_interrupted()
             with store.resume(location.rsplit("/", 1)[-1]) as (saved, checkpoint):
-                run_council(TASK, model, checkpoint=checkpoint, workflow_version=saved["workflow_version"])
+                run_council(TASK, model, checkpoint=checkpoint, before_local=checkpoint.reserve_local,
+                            workflow_version=saved["workflow_version"])
         completed = self.client.get(location).json()
         self.assertEqual(completed["status"], "complete")
         self.assertFalse(completed["recovery_required"])

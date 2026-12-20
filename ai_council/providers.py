@@ -7,6 +7,7 @@ import shutil
 import socket
 import subprocess
 from dataclasses import dataclass
+from functools import partial
 from tempfile import TemporaryDirectory, TemporaryFile
 from threading import Event, Timer
 from time import monotonic, monotonic_ns
@@ -442,17 +443,18 @@ def _codex_environment():
     return {key: value for key, value in os.environ.items() if key.upper() in allowed}
 
 
-def _execute_codex(args, prompt, *, cwd, env, timeout):
+def _execute_codex(args, prompt, *, cwd, env, timeout, launch_guard=None):
     # Regular temporary files keep subprocess I/O from blocking on a full pipe.
     # Poll their lengths while the child runs and bound what the parent reads.
     with TemporaryFile(dir=cwd) as source, TemporaryFile(dir=cwd) as output, TemporaryFile(dir=cwd) as diagnostics:
         source.write(prompt)
         source.seek(0)
         try:
-            process = subprocess.Popen(args, stdin=source, stdout=output, stderr=diagnostics, cwd=cwd, env=env)
+            spawn = partial(subprocess.Popen, args, stdin=source, stdout=output, stderr=diagnostics, cwd=cwd, env=env)
+            process = spawn() if launch_guard is None else launch_guard(spawn)
         except OSError:
             raise ProviderError(
-                "Could not start the native Codex executable.", code="provider_unavailable", outcome="not_dispatched",
+                "Could not confirm the native Codex process launch.", code="provider_unavailable",
             ) from None
         deadline = monotonic() + timeout
         try:
@@ -488,7 +490,7 @@ class Codex:
 
     def __init__(
         self, executable: Path, model: str | None = None, timeout: int = 120,
-        reasoning_effort: str | None = None, *, check_cancelled=None,
+        reasoning_effort: str | None = None, *, check_cancelled=None, launch_guard=None,
     ):
         self.executable = executable
         self.model = CODEX_DEFAULT_MODEL if model is None else model
@@ -500,6 +502,7 @@ class Codex:
         self.timeout = timeout
         self.reasoning_effort = reasoning_effort
         self.check_cancelled = check_cancelled
+        self.launch_guard = launch_guard
 
     @staticmethod
     def models() -> list[dict]:
@@ -607,7 +610,8 @@ class Codex:
             self._check_authentication(env, directory)
             if self.check_cancelled is not None:
                 self.check_cancelled()
-            result = _execute_codex([*args, "-"], payload, cwd=directory, env=env, timeout=self.timeout)
+            result = _execute_codex([*args, "-"], payload, cwd=directory, env=env, timeout=self.timeout,
+                                    launch_guard=self.launch_guard)
         generation = _codex_result(result.stdout, result.stderr, result.returncode, self.model)
         if on_text is not None:
             on_text(generation.text)

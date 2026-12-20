@@ -20,7 +20,7 @@
 
 ## Key Engineering Highlights
 
-- **Deterministic 6-Stage Deliberation State Machine:** Every completed stage commits immediately to a local SQLite v5 store (`.council-local/council.sqlite3`). Interrupted, cancelled, or failed sessions preserve prior stages and resume cleanly without repeating completed inference.
+- **Deterministic 6-Stage Deliberation State Machine:** Every completed stage commits immediately to local SQLite (`.council-local/council.sqlite3`). Pause and recovery reuse valid checkpoints. Unmatched cloud attempts block automatic redispatch.
 - **Anti-Hallucination Citation Guards:** Cross-examination findings, rebuttals, and final coverage assessments are validated against strict JSON schemas, reject duplicate JSON keys, and require **contiguous verbatim quotes** from the task or proposals before a checkpoint is accepted.
 - **Versioned Requirements & SHA-256 File Evidence:** Extract or author structured requirements (`R001`, `R002`, ...) with immutable revisions, stale-stage detection, and project-local file evidence backed by full-file SHA-256 drift checks.
 - **Local and cloud routing:** Runs locally against loopback Ollama by default. Hybrid use requires `--allow-cloud` in the CLI or approval of each exact payload in the browser. Both paths use the two-attempt SQLite ledger and run Codex in a read-only sandbox with tool features disabled.
@@ -58,7 +58,12 @@ npm --prefix web run build
 Open **`http://127.0.0.1:8765/`** in your browser:
 - Select **New session**, enter a task (up to 3,000 UTF-8 bytes), choose an installed Ollama model and context window (`8,192` or `16,384` tokens), and click **Start local council**.
 - Watch live stage progress and provisional streamed output. **Cancel session** stops the current browser run at the next provider packet or request boundary and preserves earlier checkpoints. If Ollama is silent, its request timeout bounds the wait.
+- **Pause session** stops after a saved stage or before an unapproved Codex call. Open the paused session and choose **Resume session**. Outstanding Codex calls require new approval.
+- Use **Prepare requirements** to review and edit a draft before approving its revision. The **Evidence** view records human decisions, fingerprinted source references and classified claims.
+- **Project context** previews selected local files, directories, Git diffs and pasted prompts. Save the preview and select the snapshot on the session form. Hybrid runs require a snapshot explicitly made eligible for Codex previews, then ask for approval of each actual request.
+- **Models** shows the local provider connection, installed models, host information and local smoke-test settings. **Agents** manages a versioned catalog. New sessions pin that catalog while the current workflow uses its built-in stage assignments.
 - Browse the 50 most recent sessions, search tasks, inspect individual stage checkpoints and final coverage assessments, or copy the synthesized implementation prompt.
+- Open a completed session and use **Export session** to download Markdown, plain text, or JSON. The report includes the saved stages, requirements revisions, findings, coverage, evidence references, and recorded usage. **Copy prompt** copies the final prompt by itself.
 
 For a hybrid run, sign in to the installed Codex CLI with ChatGPT and choose **Hybrid with Codex**. The browser pauses at each Codex stage and displays the exact JSON for that request. Select **Approve and send to Codex** only for the payload you want to send. The first request contains the task and proposal instructions. The synthesis request can also contain generated proposals, findings, and rebuttals. Approvals expire after two minutes. Cancelling leaves completed stages available. A request already sent to Codex can finish before the session stops.
 
@@ -70,6 +75,7 @@ For a hybrid run, sign in to the installed Codex CLI with ChatGPT and choose **H
 ```powershell
 python -m ai_council models
 python -m ai_council run --model 'gemma4:12b' 'Design a deterministic CSV validator for inventory imports.'
+python -m ai_council run --template problem_solving --model 'gemma4:12b' 'Compare two rollout strategies for a local CSV validator.'
 ```
 - Uses sequential local inference at `8,192` tokens by default; pass `--context 16384` on capable hardware for larger prompts.
 - Pass `--json` to emit the full structured transcript, findings, rebuttal decisions, coverage report, and token/timing metrics (or `-` to read the task from `stdin`).

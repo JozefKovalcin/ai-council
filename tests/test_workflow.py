@@ -2,7 +2,7 @@ import json
 import unittest
 
 from ai_council.providers import Generation, ProviderError
-from ai_council.workflow import run_council
+from ai_council.workflow import PROBLEM_SOLVING_WORKFLOW, run_council
 
 
 class RecordingProvider:
@@ -47,6 +47,26 @@ class CouncilTests(unittest.TestCase):
         result = run_council("task", local)
         self.assertEqual(result["final"], "final")
         self.assertEqual([step["provider"] for step in result["steps"]], ["ollama"] * 3)
+
+    def test_problem_solving_compares_options_and_verifies_a_direct_answer(self):
+        answer = "Use a dry run to compare options before committing."
+        verification = json.dumps({"assessments": [
+            {"target_id": "task", "status": "covered", "reason": "The answer recommends a comparison.", "quote": answer},
+        ]})
+        local = RecordingProvider("Compare two options.", '{"findings":[]}', verification)
+        cloud = RecordingProvider("Test each option's assumptions.", answer)
+        previews = []
+        result = run_council("Compare two rollout strategies.", local, cloud, previews.append,
+                             workflow_version=PROBLEM_SOLVING_WORKFLOW)
+
+        self.assertEqual(local.prompts[0]["input"], cloud.prompts[0]["input"])
+        self.assertIn("competing explanations or solutions", cloud.prompts[0]["instructions"])
+        self.assertIn("Answer the original problem directly", cloud.prompts[1]["instructions"])
+        self.assertIn("synthesized answer", local.prompts[-1]["instructions"])
+        self.assertEqual(local.prompts[-1]["input"]["synthesized_answer"], answer)
+        self.assertEqual(result["template"], "problem_solving")
+        self.assertEqual(result["final"], answer)
+        self.assertEqual(len(previews), 2)
 
     def test_cloud_requires_preview_before_any_generation(self):
         local = RecordingProvider("proposal")

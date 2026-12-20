@@ -1,10 +1,11 @@
+from contextlib import closing
 import sqlite3
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from ai_council.providers import Generation, ProviderError
-from ai_council.sessions import DATABASE, open_store
+from ai_council.sessions import DATABASE, SCHEMA_VERSION, SessionPaused, open_history, open_store
 from ai_council.workflow import run_council
 
 
@@ -20,6 +21,102 @@ class FixtureProvider:
 
 
 class SessionTests(unittest.TestCase):
+    def test_pause_commits_checkpoint_and_resumes_once_with_pinned_context(self):
+        path = Path(self.enterContext(TemporaryDirectory(dir=Path.cwd()))) / "council.db"
+        with open_store(path) as store, self.assertRaises(SessionPaused):
+            with store.session("task", "fixture", None, hybrid=False, context=16384) as (session_id, old_save):
+                with open_store(path) as control:
+                    self.assertTrue(control.request_pause(session_id))
+                    self.assertEqual(control.get(session_id)["status"], "pausing")
+                old_save({"stage": "ollama_proposal", "provider": "ollama", "text": "saved"})
+
+        with open_store(path) as resumed, open_store(path) as competitor:
+            resumed.mark_interrupted()
+            previous = resumed.get(session_id)
+            self.assertEqual(previous["status"], "paused")
+            self.assertEqual(previous["execution"]["context"], 16384)
+            revision = previous["execution"]["state_revision"]
+            with resumed.resume(session_id, expected_state_revision=revision, expected_execution_revision=1) as (saved, save):
+                with self.assertRaisesRegex(ValueError, "state changed"), competitor.resume(
+                    session_id, expected_state_revision=revision,
+                ):
+                    self.fail("A competing resume obtained the same execution.")
+                run_council("task", FixtureProvider('{"findings":[]}', "final"), checkpoint=save,
+                            completed_steps=saved["steps"])
+            self.assertEqual(resumed.get(session_id)["status"], "complete")
+            self.assertEqual([event["kind"] for event in resumed.workflow_events(session_id)], [
+                "session_started", "pause_requested", "stage_completed", "session_paused", "session_resumed",
+                "stage_completed", "stage_completed",
+            ])
+            self.assertEqual([event["sequence"] for event in resumed.workflow_events(session_id, after=4)], [5, 6, 7])
+
+    def test_legacy_resume_records_settings_and_fences_old_callback_on_the_same_store(self):
+        path = Path(self.enterContext(TemporaryDirectory(dir=Path.cwd()))) / "council.db"
+        with open_store(path) as store:
+            with store.session("task", "fixture", None, hybrid=False) as (session_id, old_save):
+                old_save({"stage": "ollama_proposal", "provider": "ollama", "text": "saved"})
+            store.mark_interrupted()
+            with self.assertRaises(ProviderError), store.resume(session_id, context=16384, timeout=33) as (saved, _):
+                self.assertEqual(saved["execution"]["context"], 16384)
+                with self.assertRaisesRegex(ValueError, "active session"):
+                    old_save({"stage": "cross_examination", "provider": "ollama", "text": "stale"})
+                raise ProviderError("fixture failure")
+            self.assertEqual(store.get(session_id)["execution"]["timeout"], 33)
+            with store.resume(session_id, context=8192) as (saved, _):
+                self.assertEqual(saved["execution"]["context"], 8192)
+                self.assertEqual(saved["execution"]["timeout"], 33)
+
+    def test_recovery_fences_an_old_worker_and_keeps_unmatched_cloud_reservation(self):
+        path = Path(self.enterContext(TemporaryDirectory(dir=Path.cwd()))) / "council.db"
+        with open_store(path) as old, old.session("task", "fixture", "cloud", hybrid=True) as (session_id, save):
+            save({"stage": "ollama_proposal", "provider": "ollama", "text": "local"})
+            old.reserve_cloud(session_id, "codex_proposal")
+            with open_store(path) as recovered:
+                recovered.mark_interrupted()
+                with self.assertRaisesRegex(ValueError, "without a checkpoint"), recovered.resume(session_id, allow_cloud=True):
+                    self.fail("An ambiguous cloud attempt was retried.")
+            with self.assertRaisesRegex(ValueError, "active session"):
+                save({"stage": "codex_proposal", "provider": "codex", "text": "late"})
+        with open_history(path) as history:
+            session = history.get(session_id)
+            self.assertEqual(session["status"], "interrupted")
+            self.assertEqual(session["cloud_usage"]["attempted_stages"], ["codex_proposal"])
+
+    def test_v5_remains_readable_and_migration_preserves_recoverable_backup(self):
+        directory = Path(self.enterContext(TemporaryDirectory(dir=Path.cwd())))
+        path = directory / "council.db"
+        with open_store(path) as store, store.session("task", "fixture", None, hybrid=False) as (session_id, save):
+            run_council("task", FixtureProvider("proposal", '{"findings":[]}', "legacy final"), checkpoint=save)
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("DROP TABLE local_attempts")
+            db.execute("DROP TABLE session_contexts")
+            db.execute("DROP TABLE project_contexts")
+            db.execute("DROP TABLE session_agent_catalog")
+            db.execute("DROP TABLE agent_catalog")
+            db.execute("DROP TABLE evidence_sources")
+            db.execute("DROP TABLE evidence_claims")
+            db.execute("DROP TABLE workflow_events")
+            db.execute("DROP TABLE execution_state")
+            db.execute("PRAGMA user_version=5")
+        untouched = path.read_bytes()
+        with open_history(path) as history:
+            self.assertEqual(history.get(session_id)["final"], "legacy final")
+        self.assertEqual(path.read_bytes(), untouched)
+
+        with open_store(path) as migrated:
+            self.assertEqual(migrated.connection.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
+            self.assertEqual(migrated.get(session_id)["final"], "legacy final")
+            self.assertIsNone(migrated.get(session_id)["execution"]["context"])
+        [backup] = directory.glob(f"council.before-v5-to-v{SCHEMA_VERSION}-*.sqlite3")
+        restored = directory / "restore.sqlite3"
+        with closing(sqlite3.connect(backup)) as source, closing(sqlite3.connect(restored)) as target:
+            source.backup(target)
+            self.assertEqual(target.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            self.assertEqual(target.execute("PRAGMA foreign_key_check").fetchall(), [])
+        with open_history(restored) as history:
+            self.assertEqual(history.schema_version, 5)
+            self.assertEqual(history.get(session_id)["final"], "legacy final")
+
     def test_completed_session_reopens_with_ordered_stages(self):
         with TemporaryDirectory(dir=Path.cwd()) as directory:
             path = Path(directory) / "council.db"
@@ -74,11 +171,12 @@ class SessionTests(unittest.TestCase):
             path = Path(directory) / "council.db"
             conn = sqlite3.connect(path)
             try:
-                conn.execute("PRAGMA user_version=9")
+                newer_version = SCHEMA_VERSION + 1
+                conn.execute(f"PRAGMA user_version={newer_version}")
                 with self.assertRaisesRegex(ValueError, "schema"):
                     with open_store(path):
                         self.fail("Opened an unsupported schema.")
-                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 9)
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], newer_version)
             finally:
                 conn.close()
 

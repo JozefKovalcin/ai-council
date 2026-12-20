@@ -9,6 +9,8 @@ type CloudPreview = {
   limit: number
   expires_after_seconds: number
   destination: string
+  model: string
+  reasoning_effort: string | null
 }
 
 export function CloudReview({ session, stage, elapsed }: { session: string; stage: string; elapsed: number }) {
@@ -42,6 +44,7 @@ export function CloudReview({ session, stage, elapsed }: { session: string; stag
       {preview ? (
         <>
           <p className="form-note">{preview.destination} · Request {preview.attempt} of {preview.limit}</p>
+          <p className="form-note">{preview.model}{preview.reasoning_effort && ` · ${preview.reasoning_effort} reasoning effort`}</p>
           <p className="form-note">Approval expires in {remaining} s.</p>
           <pre className="plain-text" aria-label="Exact Codex payload" tabIndex={0} dir="ltr">{preview.prompt}</pre>
           <button type="button" className="button" disabled={submitting || approved || remaining === 0}

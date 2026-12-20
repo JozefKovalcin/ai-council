@@ -11,9 +11,9 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from ai_council.final_verification import VERIFICATION_SCHEMA
-from ai_council.local_runs import LocalRuns
+from ai_council.local_runs import CLOUD_APPROVAL_SECONDS, LocalRuns
 from ai_council.providers import Codex, Generation, ProviderError
-from ai_council.sessions import SessionCancelled, open_history, open_store
+from ai_council.sessions import CloudApprovalExpired, SessionCancelled, open_history, open_store
 from ai_council.web import create_app
 
 
@@ -40,6 +40,14 @@ class FixtureOllama:
         else:
             output = "Handle a local číslo."
         return Generation(output, "fixture", {})
+
+
+class FixtureCodexForPreflight:
+    def __init__(self, _check_cancelled):
+        pass
+
+    def generate(self, _prompt):
+        raise AssertionError("This test must inject a preflight failure.")
 
 
 class HybridApiTests(unittest.TestCase):
@@ -73,9 +81,10 @@ class HybridApiTests(unittest.TestCase):
                 return Generation(output, "codex-fixture", {})
         return FixtureCodex()
 
-    def start(self):
+    def start(self, **fields):
         response = self.client.post(
-            "/api/sessions", headers=HEADERS, json={"mode": "hybrid", "task": TASK, "model": "fixture"},
+            "/api/sessions", headers=HEADERS,
+            json={"mode": "hybrid", "task": TASK, "model": "fixture", **fields},
         )
         self.assertEqual(response.status_code, 202, response.text)
         return response.headers["location"]
@@ -98,7 +107,7 @@ class HybridApiTests(unittest.TestCase):
     def terminal(self, location):
         def ready():
             data = self.client.get(location).json()
-            return data if data["status"] != "running" else None
+            return data if data["status"] not in {"running", "pausing"} else None
         return self.wait_for(ready)
 
     def approve(self, location, preview, *, headers=HEADERS):
@@ -137,6 +146,33 @@ class HybridApiTests(unittest.TestCase):
         self.assertEqual(len(self.calls), 2)
         self.assertEqual(self.client.get(location + "/cloud-preview").status_code, 404)
         self.assertNotIn(second["id"], json.dumps(finished))
+
+    def test_exact_cloud_approvals_include_only_the_selected_frozen_snapshot(self):
+        def save_snapshot(text, scope):
+            selection = {"selections": [{"kind": "prompt", "text": text}]}
+            preview = self.client.post("/api/project-context/preview", headers=HEADERS, json=selection)
+            self.assertEqual(preview.status_code, 200, preview.text)
+            reviewed = preview.json()
+            saved = self.client.post("/api/project-context/snapshots", headers=HEADERS, json={
+                **selection, "expected_sha256": reviewed["sha256"], "scope": scope,
+            })
+            self.assertEqual(saved.status_code, 201, saved.text)
+            return saved.json()["id"], reviewed["items"]
+
+        save_snapshot("Private fixture for local use only.", "local_only")
+        selected, items = save_snapshot("Reviewed attachment with Slovak text: číslo.", "cloud_allowed")
+        location = self.start(context_snapshot_id=selected)
+        first = self.preview(location)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(json.loads(first["prompt"])["input"]["project_context"], items)
+        self.assertEqual(self.approve(location, first).status_code, 202)
+        second = self.preview(location)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(json.loads(second["prompt"])["input"]["project_context"], items)
+        self.assertEqual(self.approve(location, second).status_code, 202)
+        self.assertEqual(self.terminal(location)["status"], "complete")
+        self.assertEqual([body for body, _ in self.calls], [first["prompt"].encode(), second["prompt"].encode()])
+        self.assertTrue(all(b"Private fixture" not in body for body, _ in self.calls))
 
     def test_cancel_pending_preview_keeps_local_proposal_and_does_not_dispatch(self):
         location = self.start()
@@ -195,6 +231,92 @@ class HybridApiTests(unittest.TestCase):
                 self.assertEqual(saved["pending_cloud_stages"], ("synthesis",))
                 raise SessionCancelled()
 
+    def test_cancel_supersedes_pause_during_in_flight_codex_call(self):
+        self.release_dispatch.clear()
+        location = self.start()
+        try:
+            self.assertEqual(self.approve(location, self.preview(location)).status_code, 202)
+            self.assertTrue(self.dispatch_started.wait(2))
+            self.assertEqual(self.client.post(location + "/pause", headers=HEADERS).status_code, 202)
+            self.assertEqual(self.client.post(location + "/cancel", headers=HEADERS).status_code, 202)
+        finally:
+            self.release_dispatch.set()
+        finished = self.terminal(location)
+        self.assertEqual(finished["status"], "cancelled")
+        self.assertEqual([step["stage"] for step in finished["steps"]], ["ollama_proposal", "codex_proposal"])
+
+    def test_approval_expires_during_preflight_before_exec(self):
+        runs = LocalRuns(self.database, FixtureOllama, lambda check: Codex(Path("fixture"), check_cancelled=check))
+        with patch("ai_council.local_runs.monotonic") as clock:
+            clock.return_value = 10
+
+            def finish_login(*_args):
+                clock.return_value += CLOUD_APPROVAL_SECONDS
+
+            with (
+                patch.object(Codex, "_policy_version", return_value="0.172.0"),
+                patch.object(Codex, "_check_authentication", side_effect=finish_login),
+                patch("ai_council.providers._execute_codex") as execute,
+            ):
+                session_id = runs.start(TASK, "fixture", 8192, hybrid=True).result(timeout=2)
+                try:
+                    live = runs.active(session_id)
+                    self.assertTrue(live.approve_cloud(self.wait_for(live.pending_cloud)["id"]))
+                    self.wait_for(lambda: True if runs.active(session_id) is None else None)
+                finally:
+                    runs.shutdown()
+                execute.assert_not_called()
+        with open_history(self.database) as store:
+            saved = store.get(session_id)
+        self.assertEqual(saved["status"], "cancelled")
+        self.assertEqual(saved["error"], str(CloudApprovalExpired()))
+        self.assertEqual(saved["cloud_usage"]["attempted_stages"], [])
+
+    def test_definitive_preflight_failure_releases_reservation_and_allows_resume(self):
+        error = ProviderError("Login unavailable.", code="provider_authentication", outcome="not_dispatched")
+        with patch.object(FixtureCodexForPreflight, "generate", side_effect=error):
+            app = create_app(self.database, ollama=FixtureOllama, codex=FixtureCodexForPreflight)
+            with TestClient(app, base_url=ORIGIN) as client:
+                self.client = client
+                location = self.start()
+                self.assertEqual(self.approve(location, self.preview(location)).status_code, 202)
+                self.assertEqual(self.terminal(location)["status"], "failed")
+        with open_store(self.database) as store, self.assertRaises(SessionCancelled):
+            with store.resume(location.rsplit("/", 1)[-1], allow_cloud=True) as (saved, _):
+                self.assertEqual(saved["cloud_usage"]["attempted_stages"], [])
+                self.assertEqual(saved["pending_cloud_stages"], ("codex_proposal", "synthesis"))
+                raise SessionCancelled()
+
+    def test_pause_during_preflight_keeps_session_resumable_without_spending_budget(self):
+        entered = Event()
+        release = Event()
+
+        def finish_login(*_args):
+            entered.set()
+            self.assertTrue(release.wait(5))
+
+        def codex(check):
+            return Codex(Path("fixture"), check_cancelled=check, launch_guard=check)
+
+        with (
+            patch.object(Codex, "_policy_version", return_value="0.172.0"),
+            patch.object(Codex, "_check_authentication", side_effect=finish_login),
+            patch("ai_council.providers.subprocess.Popen") as spawn,
+            TestClient(create_app(self.database, ollama=FixtureOllama, codex=codex), base_url=ORIGIN) as client,
+        ):
+            self.client = client
+            location = self.start()
+            try:
+                self.assertEqual(self.approve(location, self.preview(location)).status_code, 202)
+                self.assertTrue(entered.wait(2))
+                self.assertEqual(self.client.post(location + "/pause", headers=HEADERS).status_code, 202)
+            finally:
+                release.set()
+            saved = self.terminal(location)
+        spawn.assert_not_called()
+        self.assertEqual(saved["status"], "paused")
+        self.assertEqual(saved["cloud_budget"]["attempted_stages"], [])
+
     def test_shutdown_wakes_pending_approval_and_never_reserves(self):
         app = create_app(self.database, ollama=FixtureOllama, codex=self.make_codex)
         with TestClient(app, base_url=ORIGIN) as closing:
@@ -217,7 +339,10 @@ class HybridApiTests(unittest.TestCase):
             return subprocess.CompletedProcess([], 0, b"Logged in using ChatGPT\n", b"")
 
         runs = LocalRuns(self.database, FixtureOllama, lambda check: Codex(Path("fixture"), check_cancelled=check))
-        with patch("ai_council.providers.subprocess.run", side_effect=login) as process:
+        with (
+            patch.object(Codex, "_policy_version", return_value="0.172.0"),
+            patch("ai_council.providers.subprocess.run", side_effect=login) as process,
+        ):
             session_id = runs.start(TASK, "fixture", 8192, hybrid=True).result(timeout=2)
             live = runs.active(session_id)
             self.assertTrue(live.approve_cloud(self.wait_for(live.pending_cloud)["id"]))
@@ -234,5 +359,5 @@ class HybridApiTests(unittest.TestCase):
         with open_history(self.database) as store:
             saved = store.get(session_id)
         self.assertEqual(saved["status"], "cancelled")
-        self.assertEqual(saved["cloud_usage"]["attempted_stages"], ["codex_proposal"])
+        self.assertEqual(saved["cloud_usage"]["attempted_stages"], [])
         self.assertEqual([step["stage"] for step in saved["steps"]], ["ollama_proposal"])

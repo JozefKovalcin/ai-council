@@ -81,6 +81,25 @@ class RequirementStoreTests(unittest.TestCase):
         root = self.enterContext(TemporaryDirectory(dir=Path.cwd()))
         self.path = Path(root) / "registry.sqlite3"
 
+    def test_conflict_requires_resolution_before_start_and_preserves_revision_history(self):
+        with open_store(self.path) as store:
+            session = store.prepare(TASK, "fixture", manual_requirements(["Offline only.", "Use online validation."]))
+            store.revise_requirements(session, 1, requirement_id="R001", conflict_with="R002",
+                                      conflict_action="add", conflict_note="The network requirements disagree.")
+            with self.assertRaisesRegex(ValueError, "open requirement conflicts"), store.session(
+                TASK, "fixture", None, hybrid=False, prepared_id=session, revision=2,
+            ):
+                self.fail("An unresolved requirements revision was started.")
+            store.revise_requirements(session, 2, requirement_id="R002", status="not_applicable",
+                                      conflict_with="R001", conflict_action="resolve", conflict_note="Use offline validation.")
+            with store.session(TASK, "fixture", None, hybrid=False, prepared_id=session, revision=3):
+                saved = store.get(session)
+            history = saved["requirement_history"]
+            self.assertEqual(history[0]["entries"][0]["conflicts"], [])
+            self.assertEqual([entry["conflicts"][0]["status"] for entry in history[1]["entries"]], ["open", "open"])
+            self.assertEqual([entry["conflicts"][0]["status"] for entry in history[2]["entries"]], ["resolved", "resolved"])
+            self.assertEqual(history[2]["entries"][1]["original_text"], "Use online validation.")
+
     def test_revisions_preserve_originals_and_pin_a_reviewed_run(self):
         with open_store(self.path) as store:
             session_id = store.prepare(TASK, "fixture", manual_requirements(["Export a CSV."]))

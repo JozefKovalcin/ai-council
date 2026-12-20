@@ -1,16 +1,17 @@
 import argparse
-from functools import partial
 import json
 import sqlite3
 import sys
 import unicodedata
 
 from .benchmark import benchmark
-from .evidence import VERIFICATION_STATUSES
-from .providers import Codex, Ollama, ProviderError, find_codex
+from .evidence import CLAIM_CLASSES, EVIDENCE_KINDS, VERIFICATION_STATUSES
+from .benchmark_dataset import LOCALES
+from .local_model_schedule import local_model_session
+from .providers import CODEX_DEFAULT_MODEL, Codex, Ollama, ProviderError, find_codex
 from .requirements import PRIORITIES, REVIEW_STATUSES, extract_requirements, manual_requirements
 from .sessions import open_store
-from .workflow import LATEST_WORKFLOW, run_council, validate_task
+from .workflow import TEMPLATE_WORKFLOWS, run_council, validate_task
 from .workload import WorkloadBusy, local_workload
 
 
@@ -39,9 +40,8 @@ def _add_run_metadata(store, result, session_id, revision, entries):
         print(f"Final coverage: {coverage['status']}", file=sys.stderr)
         if coverage["unresolved_targets"]:
             print(f"Open verification targets: {', '.join(coverage['unresolved_targets'])}", file=sys.stderr)
-    if entries is None and result["mode"] != "hybrid":
-        return
     saved = store.get(session_id)
+    result["local_usage"] = saved["local_usage"]
     if saved["cloud_usage"] is not None:
         result["cloud_usage"] = saved["cloud_usage"]
     if entries is not None:
@@ -76,22 +76,34 @@ def main(argv=None):
     revise.add_argument("--priority", choices=PRIORITIES)
     revise.add_argument("--acceptance-criterion")
     revise.add_argument("--status", choices=REVIEW_STATUSES)
+    revise.add_argument("--conflict-with", help="ID of the other requirement in a conflict.")
+    revise.add_argument("--conflict-action", choices=("add", "resolve"))
+    revise.add_argument("--conflict-note", help="Describe the conflict or its resolution.")
     evidence = commands.add_parser("evidence", help="Record and review local evidence.")
     evidence_commands = evidence.add_subparsers(dest="action", required=True)
     references = evidence_commands.add_parser("list", help="Recheck evidence for a requirements revision.")
     attach = evidence_commands.add_parser("add", help="Attach a local file and line range to a requirement.")
     decision = evidence_commands.add_parser("verify", help="Record a human verification decision.")
-    for action in (references, attach, decision):
+    claim = evidence_commands.add_parser("claim", help="Classify a claim for a requirement revision.")
+    for action in (references, attach, decision, claim):
         action.add_argument("session_id")
         action.add_argument("--revision", type=int, required=action is not references)
     attach.add_argument("--requirement-id", required=True)
     attach.add_argument("--file", required=True, help="UTF-8 file path relative to the project root.")
     attach.add_argument("--start-line", required=True, type=int)
     attach.add_argument("--end-line", type=int, help="Inclusive ending line. Defaults to the starting line.")
+    attach.add_argument("--kind", choices=EVIDENCE_KINDS, default="file")
+    attach.add_argument("--label", help="Identify the saved test report, command result or document.")
+    attach.add_argument("--source-url", help="HTTPS provenance for a saved external source.")
+    attach.add_argument("--approve-external", action="store_true", help="Approve this exact saved external reference.")
     decision.add_argument("--requirement-id", required=True)
     decision.add_argument("--status", choices=VERIFICATION_STATUSES, required=True)
     decision.add_argument("--evidence", action="append", default=[], help="Evidence ID. Repeat to cite more.")
     decision.add_argument("--note", required=True, help="Why the selected status applies to this requirement.")
+    claim.add_argument("--requirement-id", required=True)
+    claim.add_argument("--classification", choices=CLAIM_CLASSES, required=True)
+    claim.add_argument("--evidence", action="append", default=[])
+    claim.add_argument("--text", required=True)
     bench = commands.add_parser("benchmark", help="Benchmark selected local models sequentially.")
     bench.add_argument("--model", action="append", required=True, help="Ollama model. Repeat for more models.")
     bench.add_argument("--context", type=int, action="append", choices=(4096, 8192, 16384, 32768),
@@ -99,17 +111,27 @@ def main(argv=None):
     bench.add_argument("--vram-capacity-bytes", type=int,
                        help="Measured dedicated capacity used to assess an explicitly requested 32K context.")
     bench.add_argument("--timeout", type=int, default=180, help="Provider timeout in seconds (default: 180).")
-    run = commands.add_parser("run", help="Generate an implementation prompt.")
+    quality = commands.add_parser("quality-benchmark", help="Run the versioned SK/EN quality fixtures locally.")
+    quality.add_argument("--model", action="append", required=True, help="Installed Ollama model. Repeat for more models.")
+    quality.add_argument("--context", type=int, choices=(4096, 8192, 16384), default=8192)
+    quality.add_argument("--timeout", type=int, default=180)
+    quality.add_argument("--fixture", action="append", help="Select a fixture ID. Repeat to select more fixtures.")
+    quality.add_argument("--locale", choices=LOCALES, action="append", help="Repeat to specify multiple languages.")
+    quality.add_argument("--distractor-rows", type=int, default=0, help="Archive rows to insert into the long-context fixture.")
+    quality.add_argument("--warm", action="store_true", help="Replay each cold case with its model still loaded.")
+    run = commands.add_parser("run", help="Start a Master Prompt Engineering or General Problem Solving session.")
     run.add_argument("task", nargs="?", help="Task text for a direct run. Pass '-' to read the task from stdin.")
     run.add_argument("--session-id", help="Run a prepared session.")
     run.add_argument("--revision", type=int, help="Approve this exact revision of the prepared session.")
     run.add_argument("--model", help="Ollama model. Defaults to the saved model for a prepared session.")
+    run.add_argument("--template", choices=TEMPLATE_WORKFLOWS, default="master_prompt",
+                     help="Council output template. Resume uses the saved template.")
     run.add_argument("--allow-cloud", action="store_true", help=(
         "Send the task, approved requirement entries if present, and local model outputs through Codex. "
         "Each payload is shown on stderr before it is sent. Up to two Codex calls."
     ))
     run.add_argument("--codex-exe", help="Path to the native Codex executable, if it is not found automatically.")
-    run.add_argument("--codex-model", help="Model override for Codex. Otherwise the CLI default is used.")
+    run.add_argument("--codex-model", help=f"Select a supported Codex model (default: {CODEX_DEFAULT_MODEL}).")
     run.add_argument("--codex-effort", choices=("low", "medium", "high", "xhigh", "max", "ultra"),
                      help="Reasoning effort supported by the selected Codex model.")
     run.add_argument("--timeout", type=int, default=120, help="Provider timeout in seconds (default: 120).")
@@ -121,11 +143,11 @@ def main(argv=None):
         "for outstanding stages within the saved cloud budget. Each cloud payload is previewed."
     ))
     resume.add_argument("--codex-exe", help="Path to the native Codex executable, if it is not found automatically.")
-    resume.add_argument("--timeout", type=int, default=120, help="Provider timeout in seconds (default: 120).")
+    resume.add_argument("--timeout", type=int, help="Provider timeout for legacy runs without a saved timeout.")
     resume.add_argument("--json", action="store_true", help="Print all stages and identify reused stages.")
     for execution in (run, resume):
-        execution.add_argument("--context", type=int, choices=(8192, 16384), default=8192,
-                               help="Ollama context size. Select 16384 for a compatible model and hardware.")
+        execution.add_argument("--context", type=int, choices=(8192, 16384), default=8192 if execution is run else None,
+                               help="Ollama context size. Resume uses the saved context when available.")
     options = parser.parse_args(argv)
     try:
         if options.command == "models":
@@ -154,6 +176,13 @@ def main(argv=None):
                     result = {"id": registry.add_file(
                         options.session_id, options.revision, options.requirement_id,
                         options.file, options.start_line, end_line,
+                        kind=options.kind, label=options.label, locator=options.source_url,
+                        external_approved=options.approve_external,
+                    )}
+                elif options.action == "claim":
+                    result = {"id": registry.add_claim(
+                        options.session_id, options.revision, options.requirement_id, options.text,
+                        options.classification, options.evidence,
                     )}
                 else:
                     if options.action == "verify":
@@ -170,11 +199,13 @@ def main(argv=None):
                     options.session_id, options.revision, requirement_id=options.requirement_id,
                     addition=options.add, interpretation=options.interpretation, priority=options.priority,
                     acceptance_criterion=options.acceptance_criterion, status=options.status,
+                    conflict_with=options.conflict_with, conflict_action=options.conflict_action,
+                    conflict_note=options.conflict_note,
                 )
                 result = store.get(options.session_id)
             print(json.dumps(result, indent=2))
             return 0
-        if not 1 <= options.timeout <= 900:
+        if options.timeout is not None and not 1 <= options.timeout <= 900:
             parser.error("--timeout must be between 1 and 900 seconds")
         if options.command == "prepare":
             task = _read_task(options.task)
@@ -193,28 +224,42 @@ def main(argv=None):
                                    vram_capacity_bytes=options.vram_capacity_bytes)
             print(json.dumps(result, indent=2))
             return 0 if result["complete"] else 1
+        if options.command == "quality-benchmark":
+            from .quality_benchmark import quality_benchmark
+            result = quality_benchmark(
+                options.model, options.context, options.timeout, fixture_ids=options.fixture,
+                locales=options.locale, distractor_rows=options.distractor_rows, warm=options.warm,
+            )
+            print(json.dumps(result, indent=2))
+            return 0 if result["complete"] else 1
         if options.command == "resume":
             if options.codex_exe and not options.allow_cloud:
                 parser.error("--codex-exe requires --allow-cloud")
             with local_workload(), open_store() as store:
                 store.mark_interrupted()
-                with store.resume(options.session_id, allow_cloud=options.allow_cloud) as (saved, checkpoint):
+                with store.resume(options.session_id, allow_cloud=options.allow_cloud, context=options.context,
+                                  timeout=options.timeout, record_defaults=True) as (saved, checkpoint):
                     entries = saved["registry"]["entries"] if saved["registry"] is not None else None
-                    model = Ollama(saved["local_model"], options.timeout, context=options.context)
+                    timeout = saved["execution"]["timeout"] or options.timeout or 120
+                    context = saved["execution"]["context"] or options.context or 8192
+                    model = Ollama(saved["local_model"], timeout, context=context)
                     cloud = None
                     if saved["pending_cloud_stages"]:
                         cloud = Codex(
-                            find_codex(options.codex_exe), saved["codex_model"], options.timeout,
+                            find_codex(options.codex_exe), saved["codex_model"], timeout,
                             saved["cloud_usage"]["codex_effort"],
                         )
-                    result = run_council(
-                        saved["task"], model, cloud, _preview_cloud if cloud else None,
-                        checkpoint=checkpoint, requirements=entries,
-                        completed_steps=saved["steps"],
-                        before_cloud=partial(store.reserve_cloud, options.session_id) if cloud else None,
-                        workflow_version=saved["workflow_version"],
-                        hybrid=saved["mode"] == "hybrid",
-                    )
+                    with local_model_session(model, defer_residency=True) as scheduled:
+                        result = run_council(
+                            saved["task"], scheduled, cloud, _preview_cloud if cloud else None,
+                            checkpoint=checkpoint, requirements=entries,
+                            completed_steps=saved["steps"],
+                            before_cloud=checkpoint.reserve_cloud if cloud else None,
+                            before_local=checkpoint.reserve_local,
+                            workflow_version=saved["workflow_version"],
+                            hybrid=saved["mode"] == "hybrid",
+                            project_context=store.context_for_session(options.session_id),
+                        )
                 result["reused_stages"] = [step["stage"] for step in saved["steps"]]
                 _add_run_metadata(store, result, options.session_id, saved["requirements_revision"], entries)
             print(json.dumps(result, indent=2) if options.json else _terminal_text(result["final"]))
@@ -228,10 +273,13 @@ def main(argv=None):
         elif options.task is not None or options.revision is None or options.revision < 1:
             parser.error("A prepared run requires --session-id and a positive --revision, without task text.")
         cloud = None
+        codex_model = None
         if options.allow_cloud:
-            cloud = Codex(find_codex(options.codex_exe), options.codex_model, options.timeout, options.codex_effort)
+            codex_model = options.codex_model or CODEX_DEFAULT_MODEL
+            cloud = Codex(find_codex(options.codex_exe), codex_model, options.timeout, options.codex_effort)
         entries = None
         model = options.model
+        workflow_version = TEMPLATE_WORKFLOWS[options.template]
         with local_workload(), open_store() as store:
             store.mark_interrupted()
             if options.session_id is not None:
@@ -245,17 +293,19 @@ def main(argv=None):
                 entries = saved["registry"]["entries"]
             local = Ollama(model, options.timeout, context=options.context)
             with store.session(
-                task, model, options.codex_model, hybrid=cloud is not None,
+                task, model, codex_model, hybrid=cloud is not None,
                 prepared_id=options.session_id, revision=options.revision, codex_effort=options.codex_effort,
-                workflow_version=LATEST_WORKFLOW,
+                workflow_version=workflow_version, context=options.context, timeout=options.timeout, pin_local_budget=True,
             ) as session:
                 session_id, save = session
                 print(f"Session {session_id}", file=sys.stderr)
-                result = run_council(
-                    task, local, cloud, _preview_cloud if cloud else None, checkpoint=save, requirements=entries,
-                    before_cloud=partial(store.reserve_cloud, session_id) if cloud else None,
-                    workflow_version=LATEST_WORKFLOW,
-                )
+                with local_model_session(local, defer_residency=True) as scheduled:
+                    result = run_council(
+                        task, scheduled, cloud, _preview_cloud if cloud else None, checkpoint=save, requirements=entries,
+                        before_cloud=save.reserve_cloud if cloud else None,
+                        before_local=save.reserve_local,
+                        workflow_version=workflow_version,
+                    )
             _add_run_metadata(store, result, session_id, options.revision, entries)
         print(json.dumps(result, indent=2) if options.json else _terminal_text(result["final"]))
         return 0

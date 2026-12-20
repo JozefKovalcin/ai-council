@@ -1,11 +1,13 @@
 """Serve a disposable session database to the browser tests."""
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import sleep
 
 import uvicorn
 
+from ai_council import workload
 from ai_council.providers import Generation, ProviderError
 from ai_council.requirements import manual_requirements
 from ai_council.sessions import PROJECT_ROOT, open_store
@@ -31,11 +33,17 @@ def fixture_ollama(model="", *, timeout=120, context=8192, check_cancelled=None)
 
         def generate(self, prompt, *, format_schema=None, on_text=None):
             inputs = json.loads(prompt)["input"]
-            if "synthesized_prompt" in inputs:
-                report = {"assessments": [{
-                    "target_id": "task", "status": "covered",
-                    "reason": "The prompt preserves the source.", "quote": inputs["synthesized_prompt"],
-                }]}
+            if inputs["task"] == "Use the saved project snapshot in the browser fixture.":
+                context = inputs.get("project_context") or []
+                if [item["text"].strip() for item in context] != ["Snapshot fixture: <mark>local CSV</mark>."]:
+                    raise ProviderError("The browser fixture received different project context.")
+            synthesis = inputs.get("synthesized_answer", inputs.get("synthesized_prompt"))
+            if synthesis is not None:
+                report = {"assessments": [
+                    {"target_id": target["id"], "status": "covered",
+                     "reason": "The synthesis preserves the source.", "quote": synthesis}
+                    for target in inputs["targets"]
+                ]}
                 return Generation(json.dumps(report), "browser-test-model", {})
             output = super().generate(prompt, format_schema=format_schema)
             if format_schema is None:
@@ -101,6 +109,8 @@ def seed(database: Path):
 
 
 def main():
+    if os.name == "nt":
+        workload._HOST_MUTEX_NAME = r"Local\AI Council Browser Test Workload"
     local = PROJECT_ROOT / ".council-local"
     local.mkdir(exist_ok=True)
     with TemporaryDirectory(prefix="browser-fixture-", dir=local) as temporary:

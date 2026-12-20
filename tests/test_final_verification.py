@@ -185,6 +185,8 @@ class FinalVerificationTests(unittest.TestCase):
             def transport(method, path, payload=None):
                 if path == "/api/tags":
                     return {"models": [{"name": "fixture"}]}
+                if path == "/api/ps":
+                    return {"models": []}
                 requests.append(payload)
                 return {"done": True, "response": assessment(COVERED)}
 

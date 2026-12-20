@@ -8,20 +8,34 @@ from threading import Condition, Event, Lock, Thread
 from time import monotonic
 from uuid import uuid4
 
-from .providers import MAX_GENERATION_BYTES, ProviderError
-from .sessions import CloudApprovalExpired, SessionCancelled, SessionStateWriteError, open_history, open_store
+from .local_model_schedule import local_model_session
+from .project_context import ContextSelectionError
+from .providers import CODEX_DEFAULT_MODEL, MAX_GENERATION_BYTES, ProviderError
+from .sessions import (
+    SCHEMA_VERSION, CloudApprovalExpired, CloudDispatchCancelled, LocalBudgetExhausted, SessionCancelled, SessionPaused,
+    SessionStateWriteError, open_history, open_store,
+)
 from .workflow import CLOUD_STAGES, LATEST_WORKFLOW, run_council, stage_order
-from .workload import WorkloadBusy, local_workload
+from .workload import WorkloadBusy, local_workload, workspace_workload
 
 
 log = logging.getLogger(__name__)
 _TEXT_STAGES = {"ollama_proposal", "revision", "synthesis"}
 _TERMINAL_STAGE = stage_order(False, LATEST_WORKFLOW)[-1]
 CLOUD_APPROVAL_SECONDS = 120
+DEFAULT_PROVIDER_TIMEOUT = 120
 _CLOUD_PROMPT_LIMIT = 64_000
 
 
 class UnknownLocalModel(ValueError):
+    pass
+
+
+class ResumeConflict(ValueError):
+    pass
+
+
+class DraftConflict(ValueError):
     pass
 
 
@@ -35,24 +49,40 @@ class CloudPreview:
 
 
 class LiveRun:
-    def __init__(self, session_id):
+    def __init__(self, session_id, *, pause_at_boundary=None, terminal_stage=_TERMINAL_STAGE,
+                 codex_model=CODEX_DEFAULT_MODEL, codex_effort=None):
         self.id = session_id
         self.lock = Condition()
         self.started = monotonic()
         self.stage = None
         self.text = ""
         self.cancelling = False
+        self.pausing = False
         self.cancellable = True
         self.cloud_preview = None
+        self.cloud_deadline = None
         self.cloud_stopping = False
+        self.pause_at_boundary = pause_at_boundary
+        self.terminal_stage = terminal_stage
+        self.codex_model = codex_model
+        self.codex_effort = codex_effort
 
     def snapshot(self):
         with self.lock:
             return {
                 "stage": self.stage, "text": self.text, "elapsed_seconds": int(monotonic() - self.started),
-                "cancelling": self.cancelling, "cancellable": self.cancellable,
+                "cancelling": self.cancelling, "pausing": self.pausing, "cancellable": self.cancellable,
                 "cloud_review": self._waiting_for_approval(),
             }
+
+    def pause(self, request_pause):
+        with self.lock:
+            if not self.cancellable or self.cancelling or self.pausing or not request_pause():
+                return False
+            self.pausing = True
+            self.cloud_preview = None
+            self.lock.notify_all()
+            return True
 
     def cancel(self):
         with self.lock:
@@ -71,7 +101,7 @@ class LiveRun:
     def _waiting_for_approval(self):
         return (
             self.cloud_preview is not None and not self.cloud_preview.approved
-            and not self.cloud_stopping and not self.cancelling
+            and not self.cloud_stopping and not self.cancelling and not self.pausing
             and monotonic() < self.cloud_preview.deadline
         )
 
@@ -84,6 +114,7 @@ class LiveRun:
                 "id": preview.id, "stage": preview.stage, "prompt": preview.prompt,
                 "attempt": CLOUD_STAGES.index(preview.stage) + 1, "limit": len(CLOUD_STAGES),
                 "expires_after_seconds": ceil(preview.deadline - self.started),
+                "model": self.codex_model, "reasoning_effort": self.codex_effort,
             }
 
     def approve_cloud(self, preview_id):
@@ -99,25 +130,43 @@ class LiveRun:
         if self.cloud_stopping:
             raise SessionCancelled()
 
-    def check_cloud_allowed(self):
+    def check_cloud_allowed(self, spawn=None):
         with self.lock:
-            self._check_cloud_allowed()
+            if self.cloud_deadline is None:
+                raise ValueError("The Codex dispatch has no matching approval.")
+            if self.cancelling or self.cloud_stopping:
+                raise CloudDispatchCancelled(self.stage)
+            if self.pausing:
+                self._pause_boundary(release_cloud=self.stage)
+            if monotonic() >= self.cloud_deadline:
+                self._expire_cloud()
+            if spawn is not None:
+                process = spawn()
+                self.cloud_deadline = None
+                return process
+
+    def _cloud_boundary(self):
+        self._check_cancelled()
+        self._pause_boundary()
+        self._check_cloud_allowed()
 
     def _expire_cloud(self):
         self.cloud_preview = None
         self.cancellable = False
-        raise CloudApprovalExpired()
+        raise CloudApprovalExpired(self.stage)
 
     def await_cloud(self, prompt):
         if len(prompt.encode("utf-8")) > _CLOUD_PROMPT_LIMIT:
             raise ProviderError("The Codex payload exceeds the browser preview limit.")
         with self.lock:
-            self._check_cloud_allowed()
+            self._cloud_boundary()
             if self.stage not in CLOUD_STAGES or self.cloud_preview is not None:
                 raise ValueError("This stage is not ready for a Codex preview.")
             preview = CloudPreview(uuid4().hex, self.stage, prompt, monotonic() + CLOUD_APPROVAL_SECONDS)
             self.cloud_preview = preview
             while not preview.approved:
+                if self.pausing:
+                    self._cloud_boundary()
                 self._check_cloud_allowed()
                 remaining = preview.deadline - monotonic()
                 if remaining <= 0:
@@ -126,14 +175,21 @@ class LiveRun:
 
     def reserve_cloud(self, stage, reserve):
         with self.lock:
-            self._check_cloud_allowed()
+            self._cloud_boundary()
             preview = self.cloud_preview
             if preview is None or not preview.approved or preview.stage != stage:
                 raise ValueError("The Codex dispatch has no matching approval.")
             if monotonic() >= preview.deadline:
                 self._expire_cloud()
-            self.cloud_preview = None
             reserve(stage)
+            self.cloud_deadline = preview.deadline
+            self.cloud_preview = None
+
+    def reserve_local(self, stage, reserve):
+        with self.lock:
+            self._check_cancelled()
+            self._pause_boundary()
+            return reserve(stage)
 
     def _check_cancelled(self):
         if self.cancelling:
@@ -146,8 +202,19 @@ class LiveRun:
     def begin(self, stage):
         with self.lock:
             self._check_cancelled()
+            self._pause_boundary()
             self.stage = stage
             self.text = ""
+
+    def _pause_boundary(self, *, release_cloud=None):
+        if self.pause_at_boundary is None:
+            return
+        try:
+            self.pause_at_boundary(release_cloud=release_cloud)
+        except SessionPaused:
+            self.cancellable = False
+            self.cloud_preview = None
+            raise
 
     def append(self, stage, fragment):
         with self.lock:
@@ -160,17 +227,30 @@ class LiveRun:
         with self.lock:
             if step.get("provider") != "codex":
                 self._check_cancelled()
-            save(step)
+            else:
+                self.cloud_deadline = None
+            try:
+                if self.cancelling and self.pausing:
+                    save(step, settle_pause=False)
+                else:
+                    save(step)
+            except SessionPaused:
+                self.cancellable = False
+                self.text = ""
+                raise
             self.text = ""
-            if step["stage"] == _TERMINAL_STAGE:
+            if step["stage"] == self.terminal_stage:
                 self.cancellable = False
             self._check_cancelled()
+            if self.cancellable:
+                self._pause_boundary()
 
-    def seal(self):
+    def seal(self, *, check_cancellation=True):
         with self.lock:
             self.cancellable = False
             self.cloud_preview = None
-            self._check_cancelled()
+            if check_cancellation:
+                self._check_cancelled()
 
 
 class LocalRuns:
@@ -201,10 +281,10 @@ class LocalRuns:
         if not self.database.is_file():
             return
         try:
-            with local_workload(self.lock_path):
+            with workspace_workload(self.lock_path):
                 with open_history(self.database) as history:
-                    exists = history is not None
-                if exists:
+                    current = history is not None and history.schema_version == SCHEMA_VERSION
+                if current:
                     with open_store(self.database) as store:
                         store.mark_interrupted()
         except WorkloadBusy:
@@ -212,7 +292,33 @@ class LocalRuns:
         except (OSError, sqlite3.Error, ValueError):
             log.warning("Could not reconcile interrupted local sessions.")
 
-    def start(self, task, model, context, *, hybrid=False) -> Future[str]:
+    def start(self, task, model, context, *, hybrid=False, prepared_id=None, revision=None,
+              context_snapshot_id=None, workflow_version=LATEST_WORKFLOW) -> Future[str]:
+        return self._submit(self._start, task, model, context, hybrid, prepared_id, revision, context_snapshot_id,
+                            workflow_version)
+
+    def resume(self, session_id, *, state_revision, execution_revision) -> Future[str]:
+        return self._submit(self._resume, session_id, state_revision, execution_revision)
+
+    def pause(self, session_id):
+        live = self.active(session_id)
+        if live is None:
+            return False
+        with open_store(self.database) as store:
+            return live.pause(partial(store.request_pause, session_id))
+
+    def cancel(self, session_id):
+        live = self.active(session_id)
+        if live is not None and live.cancel():
+            return True
+        with open_history(self.database) as history:
+            session = history.get(session_id) if history is not None else None
+        if session is None or session["status"] != "paused":
+            return False
+        with open_store(self.database) as store:
+            return store.cancel_paused(session_id)
+
+    def _submit(self, operation, *args):
         if not self.slot.acquire(blocking=False):
             raise WorkloadBusy("Another session holds the local inference slot.")
         ready = Future()
@@ -221,7 +327,7 @@ class LocalRuns:
             if self.stopping.is_set():
                 raise RuntimeError("The web service is stopping.")
             Thread(
-                target=self._run, args=(ready, task, model, context, hybrid),
+                target=self._work, args=(ready, operation, args),
                 name="ai-council-local-run", daemon=True,
             ).start()
         except Exception:
@@ -239,55 +345,19 @@ class LocalRuns:
         with self.slot:
             pass
 
-    def _run(self, ready, task, model, context, hybrid):
+    def _work(self, ready, operation, args):
         startup_error = None
-        live = None
         try:
             with local_workload(self.lock_path):
-                if model not in self.models():
-                    raise UnknownLocalModel()
-                if self.stopping.is_set():
-                    raise RuntimeError("The web service is stopping.")
-                with open_store(self.database) as store:
-                    store.mark_interrupted()
-                    with store.session(
-                        task, model, None, hybrid=hybrid, workflow_version=LATEST_WORKFLOW,
-                    ) as (session_id, save):
-                        live = LiveRun(session_id)
-                        with self._active_lock:
-                            self._active = live
-                        ready.set_result(session_id)
-
-                        def save_at_boundary(step):
-                            live.checkpoint(save, step)
-                            if self.stopping.is_set():
-                                raise SessionCancelled()
-
-                        def reserve_cloud(stage):
-                            live.reserve_cloud(stage, partial(store.reserve_cloud, session_id))
-
-                        try:
-                            if self.stopping.is_set():
-                                raise SessionCancelled()
-                            cloud = self.codex(live.check_cloud_allowed) if hybrid else None
-                            run_council(
-                                task, self.ollama(model, context=context, check_cancelled=live.check_cancelled),
-                                cloud, live.await_cloud if hybrid else None,
-                                checkpoint=save_at_boundary, workflow_version=LATEST_WORKFLOW,
-                                before_cloud=reserve_cloud if hybrid else None,
-                                on_stage=live.begin, on_text=live.append,
-                            )
-                        except Exception:
-                            live.seal()
-                            raise
+                operation(ready, *args)
         except SessionCancelled:
             pass
         except SessionStateWriteError as error:
             if not ready.done():
                 startup_error = error
-            if live is not None:
-                with self._active_lock:
-                    self._recovery_needed = live.id
+            with self._active_lock:
+                if self._active is not None:
+                    self._recovery_needed = self._active.id
             log.warning("Could not save the local session's terminal status.")
         except Exception as error:
             if not ready.done():
@@ -300,3 +370,114 @@ class LocalRuns:
             self.slot.release()
             if startup_error is not None:
                 ready.set_exception(startup_error)
+
+    def _start(self, ready, task, model, context, hybrid, prepared_id, revision, context_snapshot_id, workflow_version):
+        if model not in self.models():
+            raise UnknownLocalModel()
+        if self.stopping.is_set():
+            raise RuntimeError("The web service is stopping.")
+        with open_store(self.database) as store:
+            store.mark_interrupted()
+            try:
+                with store.session(
+                    task, model, CODEX_DEFAULT_MODEL if hybrid else None, hybrid=hybrid, workflow_version=workflow_version,
+                    context=context, timeout=DEFAULT_PROVIDER_TIMEOUT, prepared_id=prepared_id, revision=revision,
+                    context_snapshot_id=context_snapshot_id, pin_local_budget=True,
+                ) as (session_id, save):
+                    self._execute(ready, session_id, save, store.get(session_id), cloud_pending=hybrid,
+                                  project_context=store.context_for_session(session_id))
+            except ContextSelectionError:
+                raise
+            except ValueError:
+                if prepared_id is None or ready.done():
+                    raise
+                raise DraftConflict("The draft changed. Review the current revision before starting.") from None
+
+    def _resume(self, ready, session_id, state_revision, execution_revision):
+        if self.stopping.is_set():
+            raise RuntimeError("The web service is stopping.")
+        with open_store(self.database) as store:
+            try:
+                saved = store.get(session_id)
+                if saved is None or saved["execution"]["context"] is None:
+                    raise ResumeConflict("This session has no saved browser execution settings.")
+                execution = saved["execution"]
+                if execution["execution_revision"] != execution_revision or execution["state_revision"] != state_revision:
+                    raise ResumeConflict("Session state changed. Refresh and retry.")
+                if saved["status"] in {"running", "pausing"}:
+                    # The workload lock proves the previous worker is absent.
+                    store.mark_interrupted()
+                    state_revision = store.get(session_id)["execution"]["state_revision"]
+                claim = store.resume(
+                    session_id, allow_cloud=True, expected_state_revision=state_revision,
+                    expected_execution_revision=execution_revision,
+                )
+                with claim as (saved, save):
+                    self._execute(ready, session_id, save, saved,
+                                  cloud_pending=bool(saved["pending_cloud_stages"]),
+                                  project_context=store.context_for_session(session_id))
+            except ValueError as error:
+                if ready.done():
+                    raise
+                message = str(error)
+                if isinstance(error, LocalBudgetExhausted):
+                    raise ResumeConflict(message) from None
+                if any(reason in message for reason in ("ledger", "cloud attempt", "cloud checkpoints")):
+                    raise ResumeConflict("Cloud dispatch status is uncertain. Start a newly authorized session.") from None
+                if isinstance(error, ResumeConflict):
+                    raise
+                raise ResumeConflict("This session cannot resume from its saved checkpoints. Refresh to see its state.") from None
+
+    def _execute(self, ready, session_id, save, saved, *, cloud_pending, project_context):
+        hybrid = saved["mode"] == "hybrid"
+        version = saved["workflow_version"]
+        execution = saved["execution"]
+        timeout = execution["timeout"] if execution["timeout"] is not None else DEFAULT_PROVIDER_TIMEOUT
+        codex_model = saved["codex_model"] or CODEX_DEFAULT_MODEL
+        effort = (saved["cloud_usage"] or {}).get("codex_effort")
+        live = LiveRun(session_id, pause_at_boundary=save.pause_at_boundary,
+                       terminal_stage=stage_order(hybrid, version)[-1], codex_model=codex_model,
+                       codex_effort=effort)
+        with self._active_lock:
+            self._active = live
+            if self._recovery_needed == session_id:
+                self._recovery_needed = None
+        ready.set_result(session_id)
+
+        def save_at_boundary(step):
+            live.checkpoint(save, step)
+            if self.stopping.is_set():
+                raise SessionCancelled()
+
+        def reserve_cloud(stage):
+            live.reserve_cloud(stage, save.reserve_cloud)
+
+        try:
+            if self.stopping.is_set():
+                raise SessionCancelled()
+            cloud = None
+            if cloud_pending:
+                if codex_model != CODEX_DEFAULT_MODEL or effort is not None or timeout != DEFAULT_PROVIDER_TIMEOUT:
+                    cloud = self.codex(live.check_cloud_allowed, model=codex_model, timeout=timeout,
+                                       reasoning_effort=effort)
+                else:
+                    cloud = self.codex(live.check_cloud_allowed)
+            registry = saved["registry"]
+            local = self.ollama(saved["local_model"], timeout=timeout, context=execution["context"],
+                                check_cancelled=live.check_cancelled)
+            with local_model_session(local, defer_residency=True) as scheduled:
+                run_council(
+                    saved["task"], scheduled, cloud, live.await_cloud if cloud_pending else None,
+                    checkpoint=save_at_boundary, requirements=registry["entries"] if registry is not None else None,
+                    completed_steps=saved["steps"], workflow_version=version, hybrid=hybrid,
+                    before_cloud=reserve_cloud if cloud_pending else None,
+                    before_local=lambda stage: live.reserve_local(stage, save.reserve_local),
+                    check_local_budget=save.check_local_budget if cloud_pending else None,
+                    on_stage=live.begin, on_text=live.append, project_context=project_context,
+                )
+        except SessionCancelled:
+            live.seal(check_cancellation=False)
+            raise
+        except Exception:
+            live.seal()
+            raise

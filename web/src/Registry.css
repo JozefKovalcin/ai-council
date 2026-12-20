@@ -1,0 +1,25 @@
+.registry-navigation { margin-bottom: 1rem; }
+.registry-item { border-top: 1px solid var(--line); }
+.registry-item summary { padding: .65rem 1rem; }
+.registry-item summary .form-note { margin-left: .35rem; }
+.registry-item-body { padding: .65rem 1rem; }
+.registry-item-body > p + p { margin-top: .2rem; }
+.registry-item-body details summary { padding-inline: 0; }
+.registry-form { margin-top: .55rem; }
+.registry-form fieldset { display: grid; min-width: 0; gap: .55rem; }
+.registry-form label { display: grid; gap: .3rem; font-size: .88rem; font-weight: 650; }
+.registry-form input:not([type="checkbox"]), .registry-form textarea, .registry-form select, .registry-revision select {
+  min-width: 0;
+  width: 100%;
+  padding: .38rem .5rem;
+  color: var(--ink);
+  background: var(--page);
+  border: 1px solid var(--control-line);
+  border-radius: .35rem;
+}
+.registry-form textarea { resize: vertical; }
+.registry-form .button { justify-self: start; }
+.registry-form .registry-checkbox { display: flex; align-items: flex-start; }
+.registry-revision { display: flex; align-items: center; gap: .4rem; font-size: .85rem; }
+.registry-list { margin: .55rem 0; }
+.registry-list > li { padding: .45rem 0; border-top: 1px solid var(--line); }

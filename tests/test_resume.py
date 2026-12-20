@@ -32,6 +32,40 @@ class ResumeTests(unittest.TestCase):
         directory = Path(self.enterContext(TemporaryDirectory(dir=Path.cwd())))
         self.path = directory / "sessions.sqlite3"
 
+    def test_cli_resume_keeps_problem_solving_template_after_restart(self):
+        @contextmanager
+        def db():
+            with open_store(self.path) as store:
+                yield store
+
+        model = FixtureModel("Proposal saved before interruption.", ProviderError("Interrupted review."))
+        with (
+            patch("ai_council.__main__.open_store", db),
+            patch("ai_council.__main__.Ollama", return_value=model),
+            redirect_stderr(StringIO()),
+        ):
+            self.assertEqual(main(["run", "Compare rollout options.", "--model", "fixture",
+                                   "--template", "problem_solving", "--json"]), 1)
+        with open_store(self.path) as store:
+            session = store.recent()[0]["id"]
+            self.assertEqual(store.get(session)["template"], "problem_solving")
+
+        answer = "Pilot first."
+        verification = json.dumps({"assessments": [
+            {"target_id": "task", "status": "covered", "reason": "The answer chooses a pilot.", "quote": answer},
+        ]})
+        with (
+            patch("ai_council.__main__.open_store", db),
+            patch("ai_council.__main__.Ollama", return_value=FixtureModel('{"findings":[]}', answer, verification)),
+            redirect_stdout(StringIO()) as output,
+            redirect_stderr(StringIO()),
+        ):
+            self.assertEqual(main(["resume", session, "--json"]), 0)
+        result = json.loads(output.getvalue())
+        self.assertEqual(result["template"], "problem_solving")
+        self.assertEqual(result["reused_stages"], ["ollama_proposal"])
+        self.assertEqual(result["final"], answer)
+
     def interrupt(self, store, *, hybrid=False, prepared=False):
         session_id = None
         if prepared:
@@ -198,6 +232,11 @@ class ResumeTests(unittest.TestCase):
             before = store.get(session)
         with sqlite3.connect(self.path) as old:
             old.executescript("""
+                DROP TABLE local_attempts;
+                DROP TABLE session_contexts; DROP TABLE project_contexts;
+                DROP TABLE session_agent_catalog; DROP TABLE agent_catalog;
+                DROP TABLE evidence_sources; DROP TABLE evidence_claims;
+                DROP TABLE workflow_events; DROP TABLE execution_state;
                 DROP TABLE cloud_attempts; DROP TABLE cloud_runs;
                 ALTER TABLE sessions DROP COLUMN workflow_version;
                 PRAGMA user_version=3;

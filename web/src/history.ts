@@ -8,6 +8,7 @@ export type Session = {
   local_model: string | null
   codex_model: string | null
   created_at: string
+  template: 'master_prompt' | 'problem_solving'
 }
 
 export type Checkpoint = {
@@ -41,7 +42,11 @@ export type SessionDetail = Session & {
   live: boolean
   recovery_required: boolean
   cloud_budget: { attempted_stages: string[]; limit: number; remaining: number } | null
+  local_budget: { limit: number | null; charged: number | null; remaining: number | null; recorded: number }
+  local_budget_blocked: boolean
   approval_expired: boolean
+  execution: { execution_revision: number; state_revision: number; context: number | null; timeout: number | null }
+  resumable: boolean
 }
 
 type LoadResult<T> = { data: T } | { error: string }
@@ -82,6 +87,9 @@ export function useHistoryRequest<T>(url: string | null, revision: number, follo
 
 function routeFromHash() {
   if (window.location.hash === '#new') return 'new'
+  if (window.location.hash === '#agents') return 'agents'
+  if (window.location.hash === '#models') return 'models'
+  if (window.location.hash === '#context') return 'context'
   return /^#session\/([a-f0-9]{32})$/.exec(window.location.hash)?.[1]
 }
 

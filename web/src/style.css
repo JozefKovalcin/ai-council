@@ -109,6 +109,9 @@
 .task-details p { margin: .55rem 0 0; }
 .sheet { margin-bottom: 1.15rem; border: 1px solid var(--line); border-radius: .55rem; background: var(--paper); overflow-wrap: anywhere; }
 .section-heading { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: .55rem; padding: .72rem 1rem; border-bottom: 1px solid var(--line); }
+.export-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem; }
+.session-actions { display: flex; flex-wrap: wrap; gap: .45rem; }
+.recovery-actions { margin-bottom: 1rem; }
 .detail h3 { font-size: 1.08rem; line-height: 1.3; font-weight: 720; letter-spacing: -.012em; }
 .prompt-sheet { border-top: 3px solid var(--accent); }
 .prompt-sheet .plain-text { padding: .9rem 1rem; max-height: 34rem; overflow-y: auto; }

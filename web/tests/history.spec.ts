@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test'
+import { readFile } from 'node:fs/promises'
 
 test('opens saved history, coverage, checkpoints and older sessions from SQLite', async ({ context, page, baseURL }) => {
   const unexpectedRequests: string[] = []
@@ -21,6 +22,7 @@ test('opens saved history, coverage, checkpoints and older sessions from SQLite'
   await expect(proposal.getByText('Proposal', { exact: true })).toBeVisible()
   await page.getByRole('link', { name: /Review a saved draft/ }).click()
   await expect(detail.getByRole('heading', { name: 'Saved synthesis' })).toBeVisible()
+  await expect(detail.getByRole('button', { name: 'Export session' })).toHaveCount(0)
   await expect(detail.getByText('Final verification has yet to be saved.')).toBeVisible()
   await expect(detail.getByRole('heading', { name: 'Final coverage' })).toHaveCount(0)
   await page.reload()
@@ -31,6 +33,43 @@ test('opens saved history, coverage, checkpoints and older sessions from SQLite'
   await expect(detail.getByRole('region', { name: 'Final prompt' }).getByText('Legacy final', { exact: true })).toBeVisible()
   await expect(detail.getByRole('heading', { name: 'Final coverage' })).toHaveCount(0)
   expect(unexpectedRequests).toEqual([])
+})
+
+test('downloads a completed session in all three formats', async ({ page }) => {
+  await page.goto('/')
+  const prompt = page.getByRole('region', { name: 'Final prompt' })
+  await expect(prompt.getByRole('button', { name: 'Copy prompt' })).toBeVisible()
+  const exportButton = prompt.getByRole('button', { name: 'Export session' })
+  const exportRequests = '**/api/sessions/*/export?format=*'
+  await page.route(exportRequests, (route) => route.fulfill({ status: 503 }), { times: 1 })
+  await exportButton.click()
+  await expect(prompt.getByRole('alert')).toHaveText('Could not export this session. Try again.')
+
+  for (const [format, extension] of [['markdown', 'md'], ['text', 'txt'], ['json', 'json']]) {
+    await prompt.getByLabel('Export format').selectOption(format)
+    const [download, response] = await Promise.all([
+      page.waitForEvent('download'),
+      page.waitForResponse((response) => response.url().endsWith(`/export?format=${format}`)),
+      exportButton.click(),
+    ])
+    expect(response.ok()).toBe(true)
+    const sessionId = new URL(response.url()).pathname.split('/').at(-2)
+    const filename = `ai-council-${sessionId}.${extension}`
+    expect(response.headers()['content-disposition']).toBe(`attachment; filename="${filename}"`)
+    expect(download.suggestedFilename()).toBe(filename)
+    const bytes = await readFile(await download.path())
+    expect(bytes.equals(await response.body())).toBe(true)
+    await expect(prompt.getByRole('alert')).toHaveCount(0)
+    const contents = bytes.toString('utf8')
+    if (format === 'json') {
+      const report = JSON.parse(contents)
+      expect(report.final).toContain('Validate CSV offline.')
+      expect(report.final_verification.unresolved_targets).toContain('R002')
+    } else {
+      expect(contents).toContain('Validate CSV offline.')
+      expect(contents).toContain('Execution metrics')
+    }
+  }
 })
 
 test('fits a narrow viewport and offers dark mode', async ({ page }) => {
@@ -51,7 +90,7 @@ test('starts a local session and opens its saved result', async ({ page }) => {
   await expect(start).toBeDisabled()
   await expect(task).toHaveValue('a'.repeat(3001))
   await task.fill('Create a CSV validator from the browser.')
-  await page.getByLabel('Context').selectOption('16384')
+  await page.getByRole('combobox', { name: 'Context', exact: true }).selectOption('16384')
   const accepted = page.waitForResponse((response) =>
     response.request().method() === 'POST' && response.url().endsWith('/api/sessions'))
   await start.click()
@@ -131,7 +170,7 @@ test('watches for a CLI outcome after a browser recovery notice', async ({ page 
   await page.goto('/')
   await page.getByRole('link', { name: /Recover an older workflow/ }).click()
   await expect(page.getByRole('heading', { name: 'Recover an older workflow.' })).toBeVisible()
-  const notice = page.getByText('The previous browser run stopped before its final status could be saved.')
+  const notice = page.getByText('The previous worker stopped before its final status could be saved.')
   await expect(notice).toBeVisible()
   resumed = true
   await expect(notice).toHaveCount(0)

@@ -148,7 +148,15 @@ class RebuttalTests(unittest.TestCase):
                         save({"stage": "ollama_proposal", "provider": "ollama", "text": PROPOSAL})
                         raise KeyboardInterrupt
             with sqlite3.connect(db) as old:
-                old.executescript("ALTER TABLE sessions DROP COLUMN workflow_version; PRAGMA user_version=4;")
+                old.executescript("""
+                    DROP TABLE local_attempts;
+                    DROP TABLE session_contexts; DROP TABLE project_contexts;
+                    DROP TABLE session_agent_catalog; DROP TABLE agent_catalog;
+                    DROP TABLE evidence_sources; DROP TABLE evidence_claims;
+                    DROP TABLE workflow_events; DROP TABLE execution_state;
+                    ALTER TABLE sessions DROP COLUMN workflow_version;
+                    PRAGMA user_version=4;
+                """)
             old.close()
             with open_store(db) as store, store.resume(session) as (saved, save):
                 result = run_council(
