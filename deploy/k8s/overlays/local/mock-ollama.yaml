@@ -1,0 +1,74 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mock-ollama
+  labels:
+    app.kubernetes.io/name: mock-ollama
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: mock-ollama
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: mock-ollama
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: mock-ollama
+          image: ghcr.io/jozefkovalcin/ai-council:latest
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-m", "observability.mock_ollama"]
+          env:
+            - name: MOCK_OLLAMA_HOST
+              value: "0.0.0.0"
+            - name: MOCK_OLLAMA_PORT
+              value: "11434"
+          ports:
+            - name: ollama
+              containerPort: 11434
+          readinessProbe:
+            httpGet:
+              path: /api/version
+              port: ollama
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /api/version
+              port: ollama
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 192Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mock-ollama
+  labels:
+    app.kubernetes.io/name: mock-ollama
+spec:
+  selector:
+    app.kubernetes.io/name: mock-ollama
+  ports:
+    - name: ollama
+      port: 11434
+      targetPort: ollama

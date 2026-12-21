@@ -1,0 +1,98 @@
+services:
+  mock-ollama:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ai-council-platform:local
+    command: ["python", "-m", "observability.mock_ollama"]
+    environment:
+      MOCK_OLLAMA_HOST: "0.0.0.0"
+      MOCK_OLLAMA_PORT: "11434"
+      MOCK_OLLAMA_TTFT_MS: "${MOCK_OLLAMA_TTFT_MS:-25}"
+      MOCK_OLLAMA_CHUNK_DELAY_MS: "${MOCK_OLLAMA_CHUNK_DELAY_MS:-5}"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:11434/api/version', timeout=2).read()"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
+
+  ai-council:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ai-council-platform:local
+    environment:
+      AI_COUNCIL_HOST: "0.0.0.0"
+      AI_COUNCIL_PORT: "8765"
+      AI_COUNCIL_DATABASE: "/data/council.sqlite3"
+      AI_COUNCIL_OLLAMA_URL: "${AI_COUNCIL_OLLAMA_URL:-http://mock-ollama:11434}"
+      AI_COUNCIL_CLOUD_INPUT_USD_PER_1M: "${AI_COUNCIL_CLOUD_INPUT_USD_PER_1M:-2.50}"
+      AI_COUNCIL_CLOUD_OUTPUT_USD_PER_1M: "${AI_COUNCIL_CLOUD_OUTPUT_USD_PER_1M:-10.00}"
+    ports:
+      - "${AI_COUNCIL_HOST_PORT:-8765}:8765"
+    volumes:
+      - council-data:/data
+    depends_on:
+      mock-ollama:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/healthz', timeout=2).read()"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v3.2.1
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--web.enable-lifecycle"
+    ports:
+      - "${PROMETHEUS_HOST_PORT:-9090}:9090"
+    volumes:
+      - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./observability/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus-data:/prometheus
+    depends_on:
+      ai-council:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9090/-/healthy"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.6.0
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: "Viewer"
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: "/var/lib/grafana/dashboards/ai-council-platform.json"
+    ports:
+      - "${GRAFANA_HOST_PORT:-3000}:3000"
+    volumes:
+      - ./observability/grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./observability/grafana/provisioning/dashboards/dashboards.yml:/etc/grafana/provisioning/dashboards/dashboards.yml:ro
+      - ./observability/grafana/dashboards/ai-council-platform.json:/var/lib/grafana/dashboards/ai-council-platform.json:ro
+      - grafana-data:/var/lib/grafana
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/api/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+volumes:
+  council-data:
+  prometheus-data:
+  grafana-data:

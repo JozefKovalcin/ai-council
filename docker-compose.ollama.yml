@@ -1,0 +1,14 @@
+# Optional override to connect containerized AI Council to a host Ollama daemon.
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.ollama.yml up -d --build
+
+services:
+  mock-ollama:
+    profiles: ["mock"]
+
+  ai-council:
+    environment:
+      AI_COUNCIL_OLLAMA_URL: "${AI_COUNCIL_OLLAMA_URL:-http://host.docker.internal:11434}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on: !reset []

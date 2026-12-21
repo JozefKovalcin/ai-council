@@ -1,0 +1,90 @@
+name: Platform & LLM Evals Gate
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  llm-evals-gate:
+    name: LLM Guardrails & Pipeline Evals
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Install platform dependencies
+        run: python -m pip install -r requirements-platform.txt
+
+      - name: Run automated LLM guardrail & pipeline evals
+        run: |
+          python evals/run_evals.py --json-out eval-report.json --markdown-out eval-summary.md
+          cat eval-summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run platform unit tests
+        run: python -m unittest discover -s tests/platform -v
+
+      - name: Upload eval report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: llm-eval-report
+          path: |
+            eval-report.json
+            eval-summary.md
+
+  platform-validation:
+    name: Docker, K8s, Prometheus & OpenTofu Validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate Docker Compose config
+        run: |
+          docker compose config -q
+          docker compose -f docker-compose.yml -f docker-compose.ollama.yml config -q
+
+      - name: Build multi-stage Docker image
+        run: docker build -t ai-council-platform:ci .
+
+      - name: Validate Kubernetes Kustomize overlays
+        run: |
+          kubectl kustomize deploy/k8s/overlays/local > /tmp/k8s-local.yaml
+          kubectl kustomize deploy/k8s/overlays/production > /tmp/k8s-prod.yaml
+
+      - name: Validate Prometheus config and alert rules
+        run: |
+          docker run --rm \
+            -v "$PWD/observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro" \
+            -v "$PWD/observability/alerts.yml:/etc/prometheus/alerts.yml:ro" \
+            --entrypoint promtool \
+            prom/prometheus:v3.2.1 \
+            check config /etc/prometheus/prometheus.yml
+          docker run --rm \
+            -v "$PWD/observability/alerts.yml:/etc/prometheus/alerts.yml:ro" \
+            --entrypoint promtool \
+            prom/prometheus:v3.2.1 \
+            check rules /etc/prometheus/alerts.yml
+
+      - name: Set up OpenTofu
+        uses: opentofu/setup-opentofu@v1
+        with:
+          tofu_version: '1.9.0'
+
+      - name: Validate OpenTofu module
+        working-directory: infra/opentofu
+        run: |
+          tofu init -backend=false
+          tofu fmt -check -recursive
+          tofu validate

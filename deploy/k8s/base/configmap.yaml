@@ -1,0 +1,11 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ai-council-config
+data:
+  AI_COUNCIL_HOST: "0.0.0.0"
+  AI_COUNCIL_PORT: "8765"
+  AI_COUNCIL_DATABASE: "/data/council.sqlite3"
+  AI_COUNCIL_OLLAMA_URL: "http://mock-ollama:11434"
+  AI_COUNCIL_CLOUD_INPUT_USD_PER_1M: "2.50"
+  AI_COUNCIL_CLOUD_OUTPUT_USD_PER_1M: "10.00"

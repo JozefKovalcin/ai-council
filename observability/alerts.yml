@@ -1,0 +1,35 @@
+groups:
+  - name: ai_council_platform_slo
+    rules:
+      - alert: AICouncilReadinessDown
+        expr: up{job="ai-council"} == 0
+        for: 1m
+        labels:
+          severity: page
+          service: ai-council
+        annotations:
+          summary: AI Council metrics endpoint is unreachable
+          description: Prometheus has not scraped ai-council:8765/metrics for at least 1 minute.
+          runbook_url: https://github.com/JozefKovalcin/ai-council/blob/main/docs/runbooks/provider-unavailable.md
+
+      - alert: HighGuardrailFailureRate
+        expr: ai_council_guardrail_failure_ratio > 0.25
+        for: 5m
+        labels:
+          severity: ticket
+          service: ai-council
+        annotations:
+          summary: Elevated LLM guardrail failure ratio on {{ $labels.model }}
+          description: Model {{ $labels.model }} exceeded a 25% guardrail failure ratio for 5 minutes.
+          runbook_url: https://github.com/JozefKovalcin/ai-council/blob/main/docs/runbooks/guardrail-failure-rate.md
+
+      - alert: PipelineStageLatencyHigh
+        expr: histogram_quantile(0.95, sum by (le, stage) (rate(ai_council_stage_duration_seconds_bucket[5m]))) > 90
+        for: 10m
+        labels:
+          severity: ticket
+          service: ai-council
+        annotations:
+          summary: Deliberation stage {{ $labels.stage }} p95 latency above 90s
+          description: Stage {{ $labels.stage }} p95 latency stayed above 90 seconds for 10 minutes.
+          runbook_url: https://github.com/JozefKovalcin/ai-council/blob/main/docs/runbooks/pipeline-latency-slo.md

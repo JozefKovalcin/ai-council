@@ -1,0 +1,10 @@
+namespace                   = "ai-council"
+environment                 = "dev"
+cpu_quota                   = "4"
+memory_quota                = "8Gi"
+max_pods                    = 12
+ollama_url                  = "http://mock-ollama:11434"
+max_cloud_calls_per_session = 2
+enable_cloud_codex          = false
+enable_observability_stack  = true
+otlp_endpoint               = ""
