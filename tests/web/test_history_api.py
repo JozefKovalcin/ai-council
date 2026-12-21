@@ -1,4 +1,5 @@
 from contextlib import closing
+import json
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
@@ -68,6 +69,8 @@ class HistoryApiTests(unittest.TestCase):
         legacy = self.client.get(f"/api/sessions/{old}").json()
         self.assertEqual(legacy["final"], "Old synthesis")
         self.assertIsNone(legacy["final_verification"])
+        self.assertEqual(legacy["findings"], [])
+        self.assertEqual(legacy["rebuttals"], [])
         latest = self.client.get(f"/api/sessions/{new}").json()
         self.assertEqual(latest["final"], "New synthesis")
         self.assertEqual(latest["final_verification"]["unresolved_targets"], ["task"])
@@ -77,6 +80,40 @@ class HistoryApiTests(unittest.TestCase):
         self.assertEqual(partial["steps"][-1]["text"], "Saved draft")
         self.assertNotIn("error", partial)
         self.assertEqual(self.database.read_bytes(), before)
+
+    def test_detail_includes_validated_review_and_rebuttal(self):
+        task = "Validate literal <tag> CSV values."
+        review = json.dumps({"findings": [{
+            "category": "requirement_gap", "severity": "critical", "requirement_ids": [], "source": "task",
+            "quote": "literal <tag>", "summary": "The treatment of <tag> is unclear.",
+            "recommendation": "Define how the validator handles literal tags.",
+        }]})
+        rebuttal = json.dumps({"responses": [{
+            "finding_id": "F001", "decision": "unresolved", "reason": "The CSV rules still need clarification.",
+            "source": "none", "quote": "",
+        }]})
+        coverage = json.dumps({"assessments": [
+            {"target_id": target, "status": "unresolved", "reason": "Gap", "quote": ""}
+            for target in ("task", "F001")
+        ]})
+        with open_store(self.database) as store:
+            with store.session(task, "fixture", None, hybrid=False, workflow_version=3) as (session_id, save):
+                run_council(task, FixtureModel("Proposal", review, rebuttal, "Saved prompt", coverage),
+                            checkpoint=save, workflow_version=3)
+
+        response = self.client.get(f"/api/sessions/{session_id}")
+        self.assertEqual(response.status_code, 200, response.text)
+        detail = response.json()
+        self.assertEqual(detail["findings"], [{
+            "id": "F001", "category": "requirement_gap", "severity": "critical", "classification": "unverified",
+            "summary": "The treatment of <tag> is unclear.", "recommendation": "Define how the validator handles literal tags.",
+            "source": "task", "quote": "literal <tag>", "requirement_ids": [], "round": None,
+        }])
+        self.assertEqual(detail["rebuttals"], [{
+            "finding_id": "F001", "decision": "unresolved", "reason": "The CSV rules still need clarification.",
+            "source": "none", "quote": "", "proposal_author": "ollama", "responded_by": "ollama",
+        }])
+        self.assertEqual(detail["final_verification"]["unresolved_targets"], ["task", "F001"])
 
     def test_incompatible_database_is_distinct_from_empty_history(self):
         self.database.parent.mkdir()

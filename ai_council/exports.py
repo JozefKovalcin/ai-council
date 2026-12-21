@@ -17,10 +17,13 @@ def build_export(session, checkpoints):
     return {
         **{field: session[field] for field in _SESSION_FIELDS},
         "template": workflow_template(session["workflow_version"]),
+        **({"preset": session["preset"]} if "preset" in session else {}),
         "steps": checkpoints,
         "findings": findings,
         "rebuttals": rebuttals,
         "debate_summary": {
+            **({"converged_at_round": session["converged_at_round"]} if "converged_at_round" in session else {}),
+            **({"rejected_findings": session["rejected_findings"]} if "rejected_findings" in session else {}),
             "structured_review_saved": "findings" in session,
             "finding_count": len(findings),
             "decisions": {
@@ -54,6 +57,7 @@ def render_export(data, format):
     if format == "json":
         return _json(data) + "\n"
     info = {"template": data["template"],
+            **({"preset": data["preset"]} if "preset" in data else {}),
             **{field: data[field] for field in _SESSION_FIELDS if field not in ("task", "final", "requirement_history")}}
     sections = [
         ("Final answer" if data["template"] == "problem_solving" else "Final prompt", data["final"]),

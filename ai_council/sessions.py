@@ -15,7 +15,7 @@ from .project_context import ContextSelectionError, MAX_CONTEXT_BYTES
 from .rebuttal import rebuttal_report
 from .requirements import revise_entries
 from .workflow import (
-    CLOUD_STAGES, LEGACY_WORKFLOW, REBUTTAL_WORKFLOW,
+    CLOUD_STAGES, LEGACY_WORKFLOW, LOCAL_ONLY_PRESET_WORKFLOW, PROBLEM_SOLVING_WORKFLOW, REBUTTAL_WORKFLOW,
     completed_stages, has_final_verification, local_generation_stages, minimum_local_calls_remaining,
     pending_cloud_stages, proposal_prompt_bytes, stage_order, workflow_template,
 )
@@ -433,6 +433,12 @@ class SessionStore:
         local_stages = local_generation_stages(hybrid, workflow_version)
         # Budget every potential local stage plus one slot. Explicit resume can use any remaining slots.
         local_call_limit = len(local_stages) + 1 if pin_local_budget else None
+        if workflow_version == LOCAL_ONLY_PRESET_WORKFLOW:
+            from .preset_run import preset_plan
+
+            if not pin_local_budget or codex_model is not None or codex_effort is not None:
+                raise ValueError("The Local Only preset requires a pinned local budget and no Codex settings.")
+            local_call_limit = preset_plan().limits.local_calls
         session_id = prepared_id if prepared_id is not None else uuid4().hex
         mode = "hybrid" if hybrid else "local"
         owner = uuid4().hex
@@ -720,6 +726,10 @@ class SessionStore:
             if remaining is not None and remaining <= 0:
                 raise LocalBudgetExhausted("The local call budget for this execution is exhausted.")
             self.require_local_budget(saved)
+            if version == LOCAL_ONLY_PRESET_WORKFLOW and remaining is not None:
+                mandatory = local_generation_stages(hybrid, version, include_optional=False)
+                if stage not in mandatory and remaining <= sum(key not in completed for key in mandatory):
+                    raise LocalBudgetExhausted("The remaining local calls are reserved for required preset stages.")
             attempt_id = self.connection.execute("""
                 INSERT INTO local_attempts(session_id, stage, ordinal, owner, outcome)
                 SELECT ?, ?, coalesce(max(ordinal), 0) + 1, ?, 'reserved'
@@ -869,13 +879,20 @@ class SessionStore:
                 ).fetchone()
                 if reserved is None or step.get("provider") != "codex":
                     raise ValueError("A cloud checkpoint requires a matching recorded cloud attempt.")
+            if state["workflow_version"] == LOCAL_ONLY_PRESET_WORKFLOW and step.get("skip_reason") == "local_budget":
+                remaining = self._local_usage(session_id)["remaining"]
+                required = local_generation_stages(False, LOCAL_ONLY_PRESET_WORKFLOW, include_optional=False)
+                if remaining is None or remaining > sum(stage not in previous for stage in required):
+                    raise ValueError("An optional stage can only be skipped for budget when the required calls remain.")
             self._complete_local_attempt(session_id, step, owner, limit=state["local_call_limit"])
             self.connection.execute(
                 "INSERT INTO steps(session_id, stage, data) VALUES (?, ?, ?)",
                 (session_id, step["stage"], json.dumps(step)),
             )
+            if state["workflow_version"] == LOCAL_ONLY_PRESET_WORKFLOW:
+                self._snapshot(session_id)
             if step["stage"] == order[-1]:
-                if has_final_verification(state["workflow_version"]):
+                if has_final_verification(state["workflow_version"]) and state["workflow_version"] != LOCAL_ONLY_PRESET_WORKFLOW:
                     self._snapshot(session_id)
                 self.connection.execute(
                     "UPDATE sessions SET status='complete' WHERE id=?", (session_id,),
@@ -990,19 +1007,35 @@ class SessionStore:
         approved = () if revision is None else next(
             (version["entries"] for version in history if version["revision"] == revision), None,
         )
-        report = findings_report(steps, row["task"], approved)
-        if row["workflow_version"] >= REBUTTAL_WORKFLOW:
-            report.update(rebuttal_report(steps, row["task"], report.get("findings"), hybrid=row["mode"] == "hybrid"))
-        if has_final_verification(row["workflow_version"]):
-            report.update(verification_report(steps, approved, report.get("findings")))
-            if final is not None and "final_verification" not in report:
-                raise ValueError("The completed session has no final verification checkpoint.")
+        final_checkpoint_saved = final is not None
+        if row["workflow_version"] == LOCAL_ONLY_PRESET_WORKFLOW:
+            from .preset_run import preset_report
+
+            # The last checkpoint is audited inside its transaction before marking the session complete.
+            final_checkpoint_saved = bool(steps) and steps[-1]["stage"] == "final_verification"
+            completed_stages(
+                steps, row["mode"] == "hybrid", row["workflow_version"], complete=final_checkpoint_saved,
+            )
+            if approved is None:
+                raise ValueError("The approved revision for the stored preset is missing.")
+            report = preset_report(steps, row["task"], approved)
+        else:
+            problem_solving = row["workflow_version"] == PROBLEM_SOLVING_WORKFLOW
+            report = findings_report(steps, row["task"], approved, quarantine=problem_solving)
+            if row["workflow_version"] >= REBUTTAL_WORKFLOW:
+                report.update(rebuttal_report(steps, row["task"], report.get("findings"), hybrid=row["mode"] == "hybrid"))
+            if has_final_verification(row["workflow_version"]):
+                report.update(verification_report(steps, approved, report.get("findings"),
+                                                  downgrade_invalid_citations=problem_solving))
+        if has_final_verification(row["workflow_version"]) and final_checkpoint_saved and "final_verification" not in report:
+            raise ValueError("The completed session has no final verification checkpoint.")
         pinned_catalog = self.connection.execute("""
             SELECT catalog_revision FROM session_agent_catalog WHERE session_id=?
         """, (session_id,)).fetchone() if self.schema_version >= 8 else None
         return {
             **dict(row), "steps": steps, "final": final, "registry": registry,
             "template": workflow_template(row["workflow_version"]),
+            **({"preset": "local_only"} if row["workflow_version"] == LOCAL_ONLY_PRESET_WORKFLOW else {}),
             "execution": self._execution(session_id),
             "agent_catalog_revision": pinned_catalog["catalog_revision"] if pinned_catalog else None,
             "cloud_usage": self._cloud_usage(session_id),

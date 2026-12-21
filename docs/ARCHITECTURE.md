@@ -7,10 +7,10 @@ AI Council is a local-first workspace for generating, reviewing and verifying de
 | Component | Responsibility |
 | --- | --- |
 | `ai_council/__main__.py` | CLI intake, execution, resume, history, evidence and benchmarks |
-| `ai_council/workflow.py` | Workflow versions 1–3, stage prompts, ordered checkpoint reuse and provider routing |
+| `ai_council/workflow.py`, `workflow_plan.py`, `preset_run.py` | Workflow definitions, plan preview, provider routing and replay of ordered checkpoints |
 | `ai_council/requirements.py`, `evidence.py` | Versioned requirements and revision-scoped file evidence with hash drift detection |
 | `ai_council/findings.py`, `rebuttal.py`, `final_verification.py` | Structured review, proposer decisions and final coverage with source validation |
-| `ai_council/sessions.py` | SQLite schema v5, migration from v1–4, stage checkpoints, stale stages and Codex attempt accounting |
+| `ai_council/sessions.py` | SQLite schema v10, schema migration, stage checkpoints, stale stages and local/cloud attempt accounting |
 | `ai_council/providers.py`, `workload.py` | Ollama HTTP and native Codex CLI adapters, workspace-wide local workload lock |
 | `ai_council/local_runs.py`, `web.py`, `exports.py` | Loopback FastAPI worker, exact cloud previews, cancellation, SSE progress, history and read-only export |
 | `web/` | React and TypeScript client built with Vite and Tailwind CSS |
@@ -21,13 +21,15 @@ Requirements edits produce a new revision. History flags older results as stale 
 
 ### Legacy workflow and SQLite compatibility
 
-Workflow versions and SQLite schema versions are independent. SQLite v5 stores all three workflow versions. The v4-to-v5 migration assigned workflow v1 to existing sessions. Current launches use workflow v3. Retain the following saved stage names and order for CLI resume, history, export and migration fixtures.
+Workflow versions and SQLite schema versions are independent. The v4-to-v5 database migration assigned workflow v1 to existing sessions. The default Master Prompt workflow uses v3, General Problem Solving uses v4 and the browser Local Only preset uses v5. Retain the saved stage names and order for resume, history, export and migration fixtures.
 
 | Workflow | Local stage sequence | Hybrid differences | Terminal stage |
 | --- | --- | --- | --- |
 | v1 | `ollama_proposal` → `cross_examination` → `synthesis` | Insert `codex_proposal` immediately after `ollama_proposal` and route `synthesis` to Codex | `synthesis` |
 | v2 | `ollama_proposal` → `cross_examination` → `rebuttal` → `revision` → `synthesis` | Same two Codex stages as v1. The system records unanswered Codex findings as unresolved. | `synthesis` |
 | v3 | v2 sequence followed by `final_verification` | Same two Codex stages as v1. Final verification runs locally. | `final_verification` |
+| v4 | Same sequence as v3 with General Problem Solving prompts | Same routing as v3 | `final_verification` |
+| v5 | Two blind proposals, up to two review rounds, synthesis and final coverage | Local Only preset with Gemma and GPT-OSS | `final_verification` |
 
 In v1, archived plain-text reviews remain readable and resumable. Versions 2–3 require a structured review. A system checkpoint can stand in for rebuttal or revision when there are no applicable findings or accepted changes. Both proposals receive the original task and applicable requirement inputs without seeing each other's output. The hybrid sequences spend at most two attempts on the original Codex stages.
 
@@ -41,6 +43,12 @@ The v5 store keys `steps` and `cloud_attempts` by `(session_id, stage)`. Step ro
 | Failed hybrid v3 after a matched Codex synthesis checkpoint | Resume local final verification with zero new cloud attempts. |
 | Incomplete hybrid without an accounting row, or with a recorded attempt but no checkpoint | Keep history available and refuse continuation on that ledger. A new run requires a separately reviewed plan and authorization. |
 | A cloud checkpoint without its required ledger entry, a malformed prefix, an unsupported workflow, or a stale or missing pinned requirements revision | Refuse resume before provider work. Keep recoverable history available under its original revision and identify the conflict. |
+
+### Local Only preset
+
+Workflow v5 resolves a fixed Local Only definition. Its graph and model routing remain stable for replay. Checkpoints retain round and agent-slot metadata, and the final two stage keys use the existing history and export names. The SQLite schema is unchanged. The worker runs one Ollama model at a time under the host workload lock. It changes residency after a clean generation and leaves unrelated or ambiguous residency for Ollama to settle.
+
+The Local Only execution window is measured from session creation and includes pauses. The ledger caps local attempts at ten and protects remaining calls for required stages. Deterministic system checkpoints record a skipped round, rebuttal or revision. Structured findings keep exact source references and duplicate findings cannot trigger another rebuttal. Coverage claims without an exact matching excerpt are recorded as unresolved. The browser supports pause, resume and export for v5.
 
 ## Execution contract for new work
 

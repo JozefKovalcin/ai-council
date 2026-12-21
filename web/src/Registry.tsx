@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { useHistoryRequest } from './history'
 import { WorkflowTemplateSelect } from './NewSession'
@@ -86,16 +86,26 @@ function RegistryForm({ action, submit, onSaved, children }: {
   )
 }
 
-function RequirementList({ registry, revision, endpoint, onSaved, onApproved }: {
+function RequirementList({ registry, revision, endpoint, onSaved, onApproved, focusedRequirement }: {
   registry: Registry; revision: number; endpoint: string; onSaved: () => void; onApproved: () => void
+  focusedRequirement?: string
 }) {
+  const focusedDetails = useRef<HTMLDetailsElement>(null)
   const action = `${endpoint}/requirements/revise`
   const editable = revision === registry.current_revision
   const conflictsOpen = registry.entries.some((entry) => entry.conflicts.some((conflict) => conflict.status === 'open'))
+
+  useEffect(() => {
+    const details = focusedDetails.current
+    if (!focusedRequirement || !details) return
+    details.open = true
+    details.querySelector('summary')?.focus()
+  }, [focusedRequirement])
+
   return (
     <>
       {registry.entries.map((entry) => (
-        <details className="registry-item" key={entry.id}>
+        <details className="registry-item" key={entry.id} ref={entry.id === focusedRequirement ? focusedDetails : undefined}>
           <summary><strong>{entry.id}</strong> {entry.interpretation} <span className="form-note">{entry.verification_status === 'not_applicable' ? 'Excluded' : readable(entry.priority)}</span></summary>
           <div className="registry-item-body">
             <p className="form-note">Original requirement</p>
@@ -193,6 +203,79 @@ function RequirementList({ registry, revision, endpoint, onSaved, onApproved }: 
   )
 }
 
+const comparisonFields = [
+  ['original_text', 'Original requirement'],
+  ['interpretation', 'Interpretation'],
+  ['acceptance_criterion', 'Acceptance criterion'],
+  ['priority', 'Priority'],
+  ['verification_status', 'Status'],
+  ['conflicts', 'Conflicts'],
+] as const
+
+function comparisonValue(entry: Requirement | undefined, field: typeof comparisonFields[number][0]) {
+  if (!entry) return ''
+  if (field === 'conflicts') {
+    return [...entry.conflicts].sort((a, b) => a.requirement_id.localeCompare(b.requirement_id))
+      .map((conflict) => [
+        `${conflict.requirement_id} · ${readable(conflict.status)}`, conflict.note, conflict.resolution,
+      ].filter(Boolean).join('\n')).join('\n\n')
+  }
+  return field === 'verification_status' ? readable(entry[field]) : entry[field]
+}
+
+function RevisionComparison({ url, reload, after }: { url: string; reload: number; after: Registry }) {
+  const result = useHistoryRequest<Registry>(url, reload)
+  if (!result) return <p className="registry-item-body form-note" role="status">Loading comparison…</p>
+  if ('error' in result) return <p className="registry-item-body" role="alert">{result.error}</p>
+
+  const before = result.data
+  const previous = new Map(before.entries.map((entry) => [entry.id, entry]))
+  const current = new Map(after.entries.map((entry) => [entry.id, entry]))
+  const ids = new Set([...previous.keys(), ...current.keys()])
+  const changes = []
+  for (const id of ids) {
+    const oldEntry = previous.get(id)
+    const newEntry = current.get(id)
+    const fields = comparisonFields.flatMap(([field, label]) => {
+      const oldValue = comparisonValue(oldEntry, field)
+      const newValue = comparisonValue(newEntry, field)
+      return oldValue === newValue ? [] : [{ label, oldValue, newValue }]
+    })
+    if (fields.length) {
+      changes.push({ id, fields, change: !oldEntry ? 'Added' : !newEntry ? 'Removed' : 'Changed' })
+    }
+  }
+
+  return (
+    <section className="registry-item-body" aria-labelledby="revision-comparison-title">
+      <h4 id="revision-comparison-title">Revision comparison</h4>
+      <p className="form-note">Revision {before.revision} compared with selected revision {after.revision}.</p>
+      {changes.length === 0 && <p>No differences between these revisions.</p>}
+      {changes.map(({ id, fields, change }) => (
+        <table className="registry-comparison" key={id}>
+          <caption>{id} · {change}</caption>
+          <thead>
+            <tr>
+              <th scope="col">Field</th>
+              <th scope="col">Revision {before.revision}</th>
+              <th scope="col">Revision {after.revision} (selected)</th>
+            </tr>
+          </thead>
+          <tbody>
+            {fields.map(({ label, oldValue, newValue }) => (
+              <tr key={label}>
+                <th scope="row">{label}</th>
+                <td>{oldValue || '—'}</td>
+                <td>{newValue || '—'}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      ))}
+    </section>
+  )
+}
+
 function ReferenceOptions({ evidence }: { evidence: Evidence[] }) {
   return <label>Evidence references<select multiple name="evidence_ids" size={Math.min(5, Math.max(2, evidence.length))}>
     {evidence.map((item) => <option key={item.id} value={item.id}>{item.id} · {item.label ?? item.path} · {item.source_status}</option>)}
@@ -287,13 +370,26 @@ function EvidenceForRequirement({ entry, report, revision, endpoint, onSaved }: 
   )
 }
 
-export function RegistryWorkspace({ id, view, onApproved }: { id: string; view: 'requirements' | 'evidence'; onApproved: () => void }) {
-  const [selected, setSelected] = useState('')
+export function RegistryWorkspace({ id, view, onApproved, focusedRequirement }: {
+  id: string; view: 'requirements' | 'evidence'; onApproved: () => void; focusedRequirement?: string
+}) {
+  const [selected, setSelected] = useState<string>()
+  const [comparison, setComparison] = useState('')
   const [reload, setReload] = useState(0)
   const endpoint = `/api/sessions/${id}`
-  const registryResult = useHistoryRequest<Registry>(`${endpoint}/requirements${selected ? `?revision=${selected}` : ''}`, reload)
+  const requirementsUrl = `${endpoint}/requirements`
+  const focusPinned = Boolean(focusedRequirement) && selected === undefined
+  const latestResult = useHistoryRequest<Registry>(!selected ? requirementsUrl : null, reload)
+  const latest = latestResult && 'data' in latestResult ? latestResult.data : undefined
+  const olderPinned = focusPinned && latest?.pinned_revision !== latest?.revision ? latest?.pinned_revision : null
+  const requestedRevision = selected || olderPinned
+  const revisionResult = useHistoryRequest<Registry>(
+    requestedRevision ? `${requirementsUrl}?revision=${requestedRevision}` : null, reload,
+  )
+  const registryResult = requestedRevision ? revisionResult : latestResult
   const registry = registryResult && 'data' in registryResult ? registryResult.data : undefined
   const revision = registry?.revision
+  const comparing = view === 'requirements' && Boolean(revision && comparison && Number(comparison) !== revision)
   const evidenceResult = useHistoryRequest<EvidenceReport>(view === 'evidence' && revision ? `${endpoint}/evidence?revision=${revision}` : null, reload)
 
   function refresh() { setReload((count) => count + 1) }
@@ -305,11 +401,25 @@ export function RegistryWorkspace({ id, view, onApproved }: { id: string; view: 
         <h3 id="registry-title">{view === 'requirements' ? 'Requirements' : 'Evidence'}</h3>
         <div className="session-actions">
           {registry && registry.revisions.length > 0 && (
-            <label className="registry-revision">Revision<select value={revision ?? ''} onChange={(event) => setSelected(event.currentTarget.value)}>
+            <label className="registry-revision">Revision<select value={revision ?? ''} onChange={(event) => {
+              const next = event.currentTarget.value
+              setSelected(next)
+              if (next === comparison) setComparison('')
+            }}>
               {[...registry.revisions].reverse().map(({ revision: number }) => <option key={number} value={number}>
                 {number}{number === registry.current_revision ? ' · Latest' : ''}{number === registry.pinned_revision ? ' · Used for execution' : ''}
               </option>)}
             </select></label>
+          )}
+          {view === 'requirements' && registry && registry.revisions.length > 1 && (
+            <label className="registry-revision">Compare with
+              <select value={comparing ? comparison : ''} onChange={(event) => setComparison(event.currentTarget.value)}>
+                <option value="">Off</option>
+                {[...registry.revisions].reverse().filter((item) => item.revision !== revision).map((item) => (
+                  <option key={item.revision} value={item.revision}>Revision {item.revision}</option>
+                ))}
+              </select>
+            </label>
           )}
           <button type="button" className="button quiet" onClick={refresh}>{view === 'evidence' ? 'Recheck evidence' : 'Reload revisions'}</button>
         </div>
@@ -327,7 +437,10 @@ export function RegistryWorkspace({ id, view, onApproved }: { id: string; view: 
         </li>)}</ul>
       </div> : null}
       {registry && revision && (view === 'requirements'
-        ? <RequirementList key={revision} registry={registry} revision={revision} endpoint={endpoint} onSaved={updateRequirements} onApproved={onApproved} />
+        ? comparing
+          ? <RevisionComparison url={`${requirementsUrl}?revision=${comparison}`} reload={reload} after={registry} />
+          : <RequirementList key={revision} registry={registry} revision={revision} endpoint={endpoint}
+              onSaved={updateRequirements} onApproved={onApproved} focusedRequirement={focusPinned ? focusedRequirement : undefined} />
         : <>
           <p className="registry-item-body form-note">Attach already saved project files. Record human verification separately from model coverage.</p>
           {!evidenceResult && <p className="registry-item-body form-note" role="status">Checking evidence…</p>}

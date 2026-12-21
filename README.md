@@ -57,9 +57,11 @@ npm --prefix web run build
 
 Open **`http://127.0.0.1:8765/`** in your browser:
 - Select **New session**, enter a task (up to 3,000 UTF-8 bytes), choose an installed Ollama model and context window (`8,192` or `16,384` tokens), and click **Start local council**.
+- In **New session → Explore workflow presets**, preview a plan's stages, models and call limits. To run **Local Only**, install `gemma4:12b` and `gpt-oss:20b` in Ollama, then preview the preset and enter its task. The run allows up to two review rounds and 10 local calls, uses a 20-minute window including pauses, and resumes from Session History.
 - Watch live stage progress and provisional streamed output. **Cancel session** stops the current browser run at the next provider packet or request boundary and preserves earlier checkpoints. If Ollama is silent, its request timeout bounds the wait.
 - **Pause session** stops after a saved stage or before an unapproved Codex call. Open the paused session and choose **Resume session**. Outstanding Codex calls require new approval.
 - Use **Prepare requirements** to review and edit a draft before approving its revision. The **Evidence** view records human decisions, fingerprinted source references and classified claims.
+- In **Requirements**, use **Compare with** to see additions, removals and changed fields between saved revisions. In the session overview, selecting a requirement ID from a review finding opens the revision used by that run and focuses the cited requirement.
 - **Project context** previews selected local files, directories, Git diffs and pasted prompts. Save the preview and select the snapshot on the session form. Hybrid runs require a snapshot explicitly made eligible for Codex previews, then ask for approval of each actual request.
 - **Models** shows the local provider connection, installed models, host information and local smoke-test settings. **Agents** manages a versioned catalog. New sessions pin that catalog while the current workflow uses its built-in stage assignments.
 - Browse the 50 most recent sessions, search tasks, inspect individual stage checkpoints and final coverage assessments, or copy the synthesized implementation prompt.

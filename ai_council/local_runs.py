@@ -1,4 +1,5 @@
 from concurrent.futures import Future
+from contextlib import ExitStack
 from dataclasses import dataclass
 from functools import partial
 import logging
@@ -9,13 +10,14 @@ from time import monotonic
 from uuid import uuid4
 
 from .local_model_schedule import local_model_session
+from .preset_run import preset_plan, preset_seconds_remaining, preset_stage_key, run_local_preset
 from .project_context import ContextSelectionError
-from .providers import CODEX_DEFAULT_MODEL, MAX_GENERATION_BYTES, ProviderError
+from .providers import CODEX_DEFAULT_MODEL, MAX_GENERATION_BYTES, Ollama, ProviderError
 from .sessions import (
     SCHEMA_VERSION, CloudApprovalExpired, CloudDispatchCancelled, LocalBudgetExhausted, SessionCancelled, SessionPaused,
     SessionStateWriteError, open_history, open_store,
 )
-from .workflow import CLOUD_STAGES, LATEST_WORKFLOW, run_council, stage_order
+from .workflow import CLOUD_STAGES, LATEST_WORKFLOW, LOCAL_ONLY_PRESET_WORKFLOW, run_council, stage_order
 from .workload import WorkloadBusy, local_workload, workspace_workload
 
 
@@ -55,6 +57,8 @@ class LiveRun:
         self.lock = Condition()
         self.started = monotonic()
         self.stage = None
+        self.provider = None
+        self.model = None
         self.text = ""
         self.cancelling = False
         self.pausing = False
@@ -70,7 +74,8 @@ class LiveRun:
     def snapshot(self):
         with self.lock:
             return {
-                "stage": self.stage, "text": self.text, "elapsed_seconds": int(monotonic() - self.started),
+                "stage": self.stage, "provider": self.provider, "model": self.model,
+                "text": self.text, "elapsed_seconds": int(monotonic() - self.started),
                 "cancelling": self.cancelling, "pausing": self.pausing, "cancellable": self.cancellable,
                 "cloud_review": self._waiting_for_approval(),
             }
@@ -199,11 +204,13 @@ class LiveRun:
         with self.lock:
             self._check_cancelled()
 
-    def begin(self, stage):
+    def begin(self, stage, *, provider=None, model=None):
         with self.lock:
             self._check_cancelled()
             self._pause_boundary()
             self.stage = stage
+            self.provider = provider
+            self.model = model
             self.text = ""
 
     def _pause_boundary(self, *, release_cloud=None):
@@ -219,7 +226,7 @@ class LiveRun:
     def append(self, stage, fragment):
         with self.lock:
             self._check_cancelled()
-            if stage in _TEXT_STAGES:
+            if stage in _TEXT_STAGES or stage.startswith(("independent_proposals:", "revision:")):
                 preview = (self.text + fragment).encode("utf-8", errors="replace")[:MAX_GENERATION_BYTES]
                 self.text = preview.decode("utf-8", errors="ignore")
 
@@ -372,7 +379,14 @@ class LocalRuns:
                 ready.set_exception(startup_error)
 
     def _start(self, ready, task, model, context, hybrid, prepared_id, revision, context_snapshot_id, workflow_version):
-        if model not in self.models():
+        if workflow_version == LOCAL_ONLY_PRESET_WORKFLOW:
+            if hybrid or any(value is not None for value in (model, context, prepared_id, revision, context_snapshot_id)):
+                raise ValueError("Start Local Only with its fixed models and the task.")
+            plan = preset_plan()
+            self._check_preset_models(plan)
+            model = plan.stages[0].model
+            context = plan.stages[0].context_budget
+        elif model not in self.models():
             raise UnknownLocalModel()
         if self.stopping.is_set():
             raise RuntimeError("The web service is stopping.")
@@ -404,6 +418,10 @@ class LocalRuns:
                 execution = saved["execution"]
                 if execution["execution_revision"] != execution_revision or execution["state_revision"] != state_revision:
                     raise ResumeConflict("Session state changed. Refresh and retry.")
+                if saved["workflow_version"] == LOCAL_ONLY_PRESET_WORKFLOW:
+                    if preset_seconds_remaining(saved["created_at"]) <= 0:
+                        raise ResumeConflict("The Local Only session time limit expired. Start a new session.")
+                    self._check_preset_models(preset_plan())
                 if saved["status"] in {"running", "pausing"}:
                     # The workload lock proves the previous worker is absent.
                     store.mark_interrupted()
@@ -416,6 +434,8 @@ class LocalRuns:
                     self._execute(ready, session_id, save, saved,
                                   cloud_pending=bool(saved["pending_cloud_stages"]),
                                   project_context=store.context_for_session(session_id))
+            except UnknownLocalModel:
+                raise
             except ValueError as error:
                 if ready.done():
                     raise
@@ -452,9 +472,17 @@ class LocalRuns:
         def reserve_cloud(stage):
             live.reserve_cloud(stage, save.reserve_cloud)
 
+        def begin(stage):
+            use_cloud = hybrid and stage in CLOUD_STAGES
+            live.begin(stage, provider="codex" if use_cloud else "ollama",
+                       model=codex_model if use_cloud else saved["local_model"])
+
         try:
             if self.stopping.is_set():
                 raise SessionCancelled()
+            if version == LOCAL_ONLY_PRESET_WORKFLOW:
+                self._execute_preset(saved, live, save, save_at_boundary)
+                return
             cloud = None
             if cloud_pending:
                 if codex_model != CODEX_DEFAULT_MODEL or effort is not None or timeout != DEFAULT_PROVIDER_TIMEOUT:
@@ -473,7 +501,7 @@ class LocalRuns:
                     before_cloud=reserve_cloud if cloud_pending else None,
                     before_local=lambda stage: live.reserve_local(stage, save.reserve_local),
                     check_local_budget=save.check_local_budget if cloud_pending else None,
-                    on_stage=live.begin, on_text=live.append, project_context=project_context,
+                    on_stage=begin, on_text=live.append, project_context=project_context,
                 )
         except SessionCancelled:
             live.seal(check_cancellation=False)
@@ -481,3 +509,47 @@ class LocalRuns:
         except Exception:
             live.seal()
             raise
+
+    def _check_preset_models(self, plan):
+        missing = {stage.model for stage in plan.stages} - set(self.models())
+        if missing:
+            raise UnknownLocalModel(f"Install required Ollama models: {', '.join(sorted(missing))}.")
+
+    def _execute_preset(self, saved, live, save, checkpoint):
+        current = None
+        client = None
+        scheduled = None
+
+        def check_cancelled():
+            if self.stopping.is_set():
+                raise SessionCancelled()
+            live.check_cancelled()
+
+        with ExitStack() as residency:
+            def dispatch(stage, prompt, schema, timeout):
+                nonlocal client, current, scheduled
+                deadline = monotonic() + timeout
+                key = preset_stage_key(stage)
+                live.begin(key, provider=stage.provider, model=stage.model)
+                settings = stage.model, stage.context_budget, stage.timeout
+                if settings != current:
+                    residency.close()
+                    client = self.ollama(stage.model, context=stage.context_budget, timeout=stage.timeout,
+                                         check_cancelled=check_cancelled)
+                    scheduled = residency.enter_context(local_model_session(client, defer_residency=True))
+                    current = settings
+                attempt = live.reserve_local(key, save.reserve_local)
+                if isinstance(client, Ollama):
+                    client.request_deadline = deadline
+                response = scheduled.generate(prompt, format_schema=schema, on_text=partial(live.append, key))
+                return response, attempt
+
+            registry = saved["registry"]
+            try:
+                run_local_preset(
+                    saved["task"], dispatch, checkpoint=checkpoint, completed_steps=saved["steps"],
+                    requirements=registry["entries"] if registry is not None else (),
+                    check_cancelled=check_cancelled, remaining_seconds=preset_seconds_remaining(saved["created_at"]),
+                )
+            finally:
+                residency.close()

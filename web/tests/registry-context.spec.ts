@@ -32,6 +32,41 @@ async function prepare(page: Page, task: string) {
   await expect(page.getByRole('heading', { name: task })).toBeVisible()
 }
 
+test('previews workflow presets and explicitly starts the Local Only plan', async ({ page }) => {
+  const sessionPosts: string[] = []
+  page.on('request', (request) => {
+    const path = new URL(request.url()).pathname
+    if (request.method() === 'POST' && path.startsWith('/api/sessions')) sessionPosts.push(path)
+  })
+
+  await page.goto('/#new')
+  await page.getByText('Explore workflow presets', { exact: true }).click()
+  await page.getByRole('button', { name: 'Preview preset' }).click()
+  const stages = page.getByRole('list', { name: 'Planned stages' })
+  await expect(page.getByText(/Up to 8 local calls and 2 Codex calls/)).toBeVisible()
+  await expect(stages.getByText('Cross-examination · Round 2')).toBeVisible()
+
+  await page.getByRole('combobox', { name: 'Workflow preset', exact: true }).selectOption('local_only')
+  await expect(stages).toHaveCount(0)
+  await page.getByRole('button', { name: 'Preview preset' }).click()
+  await expect(page.getByText(/Up to 10 local calls and 0 Codex calls/)).toBeVisible()
+  await expect(stages.getByRole('listitem')).toHaveCount(10)
+  expect(sessionPosts).toEqual([])
+
+  const start = page.getByRole('button', { name: 'Start Local Only preset' })
+  await expect(start).toBeDisabled()
+  const task = 'Design a local CSV validator.'
+  await page.getByLabel('Preset task', { exact: true }).fill(task)
+  await start.click()
+  const detail = page.getByRole('main')
+  await expect(detail.getByRole('heading', { name: task })).toBeVisible()
+  await expect(detail.getByRole('heading', { name: 'Final coverage' })).toBeVisible()
+  await expect(detail.getByText('Local Only preset', { exact: true })).toBeVisible()
+  await expect(detail.getByText('Review round 1 found no new issues.')).toBeVisible()
+  await expect(detail.getByRole('button', { name: 'Export session' })).toBeVisible()
+  expect(sessionPosts).toEqual(['/api/sessions/preset'])
+})
+
 test('selects a workflow template when starting without a requirements draft', async ({ page }) => {
   const task = 'Compare two local CSV parsing approaches.'
   await page.goto('/#new')
@@ -55,6 +90,88 @@ test('selects a workflow template when starting without a requirements draft', a
   await expect(page.getByRole('heading', { name: 'Final answer' })).toBeVisible()
   await page.reload()
   await expect(page.getByRole('heading', { name: 'Final answer' })).toBeVisible()
+})
+
+test('opens a finding citation at the pinned requirement revision', async ({ page }) => {
+  await page.goto('/')
+  await page.getByRole('link', { name: /Validate CSV offline without changing the source/ }).click()
+  const detail = page.getByRole('main')
+  const requirementsTab = detail.getByRole('button', { name: 'Requirements', exact: true })
+  await requirementsTab.click()
+  const registry = detail.getByRole('region', { name: 'Requirements' })
+  const revision = registry.getByRole('combobox', { name: 'Revision' })
+  const entry = registry.locator('details.registry-item').filter({ has: page.getByText('R002', { exact: true }) })
+  const summary = entry.locator(':scope > summary')
+  await expect(revision).toHaveValue('1')
+  await summary.click()
+  await entry.getByRole('textbox', { name: 'Interpretation' }).fill('Preserve the original source file.')
+  await entry.getByRole('button', { name: 'Save requirement' }).click()
+  await expect(revision).toHaveValue('2')
+
+  await detail.getByRole('button', { name: 'Overview', exact: true }).click()
+  await detail.getByRole('button', { name: 'Open requirement R002' }).click()
+  await expect(revision).toHaveValue('1')
+  await expect(summary).toBeFocused()
+  await expect(entry.getByText('Leave the source unchanged.', { exact: true })).toBeVisible()
+  await expect(entry.getByRole('button', { name: 'Save requirement', includeHidden: true })).toHaveCount(0)
+
+  await detail.getByRole('button', { name: 'Overview', exact: true }).click()
+  await requirementsTab.click()
+  await expect(revision).toHaveValue('2')
+  await expect(summary).toContainText('Preserve the original source file.')
+  await expect(entry).not.toHaveAttribute('open')
+})
+
+test('compares requirement revisions with explicit orientation and no editing actions', async ({ page }) => {
+  await prepare(page, 'Compare requirement changes across draft revisions.')
+  const registry = page.getByRole('region', { name: 'Requirements' })
+  const revision = registry.getByRole('combobox', { name: 'Revision', exact: true })
+  const requirement = registry.locator('details.registry-item').filter({ has: page.getByText('R001', { exact: true }) })
+  await requirement.locator(':scope > summary').click()
+  await requirement.getByRole('textbox', { name: 'Interpretation' }).fill('Validate locally with a CSV parser.')
+  await requirement.getByRole('textbox', { name: 'Acceptance criterion' }).fill('Run against the saved CSV example.')
+  await requirement.getByRole('combobox', { name: 'Priority' }).selectOption('preferred')
+  await requirement.getByRole('combobox', { name: 'Scope' }).selectOption('not_applicable')
+  await requirement.getByRole('button', { name: 'Save requirement' }).click()
+  await expect(revision).toHaveValue('2')
+
+  await registry.getByText('Add a requirement', { exact: true }).click()
+  await registry.getByRole('textbox', { name: 'Requirement', exact: true }).fill('Retain the source CSV.')
+  await registry.getByRole('button', { name: 'Add requirement' }).click()
+  await expect(revision).toHaveValue('3')
+
+  await requirement.locator(':scope > summary').click()
+  await requirement.getByText('Record a conflict', { exact: true }).click()
+  await requirement.getByRole('combobox', { name: 'Conflicting requirement' }).selectOption('R002')
+  await requirement.getByLabel('Conflict description').fill('Network use conflicts with local validation.')
+  await requirement.getByRole('button', { name: 'Save conflict' }).click()
+  await expect(revision).toHaveValue('4')
+
+  const compare = registry.getByRole('combobox', { name: 'Compare with' })
+  await compare.selectOption('1')
+  const comparison = registry.getByRole('region', { name: 'Revision comparison' })
+  const changed = comparison.getByRole('table', { name: 'R001 · Changed' })
+  await expect(changed.getByRole('columnheader', { name: 'Revision 1', exact: true })).toBeVisible()
+  await expect(changed.getByRole('columnheader', { name: 'Revision 4 (selected)' })).toBeVisible()
+  for (const [field, values] of [
+    ['Interpretation', ['Validate CSV offline.', 'Validate locally with a CSV parser.']],
+    ['Acceptance criterion', ['—', 'Run against the saved CSV example.']],
+    ['Priority', ['required', 'preferred']],
+    ['Status', ['pending', 'not applicable']],
+  ] as const) {
+    await expect(changed.getByRole('row').filter({ has: page.getByRole('rowheader', { name: field, exact: true }) })
+      .getByRole('cell')).toHaveText([...values])
+  }
+  await expect(changed.getByRole('cell', { name: /Network use conflicts with local validation/ })).toBeVisible()
+  await expect(comparison.getByRole('table', { name: 'R003 · Added' })).toContainText('Retain the source CSV.')
+  await expect(registry.getByRole('button', { name: /Save requirement|Approve revision|Add requirement/ })).toHaveCount(0)
+
+  await revision.selectOption('1')
+  await compare.selectOption('4')
+  await expect(comparison.getByRole('table', { name: 'R003 · Removed' })).toContainText('Retain the source CSV.')
+  await compare.selectOption('')
+  await expect(comparison).toHaveCount(0)
+  await expect(requirement.locator(':scope > summary')).toContainText('Validate CSV offline.')
 })
 
 test('edits a requirements revision, resolves a conflict, and approves the pinned revision', async ({ page }) => {

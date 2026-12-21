@@ -23,6 +23,20 @@ def jsonl(*events):
 
 
 class OllamaTests(unittest.TestCase):
+    def test_expired_deadline_after_model_preflight_prevents_generation_dispatch(self):
+        ollama = Ollama("demo:8b")
+        ollama.request_deadline = 10
+        with (
+            patch.object(ollama, "_installed_model", return_value=LOCAL_MODEL) as preflight,
+            patch("ai_council.providers.monotonic", return_value=11),
+            patch("ai_council.providers.http.client.HTTPConnection") as connect,
+        ):
+            with self.assertRaises(ProviderError) as raised:
+                ollama.generate("sample prompt")
+        preflight.assert_called_once_with()
+        connect.assert_not_called()
+        self.assertEqual(raised.exception.outcome, "not_dispatched")
+
     def test_health_and_capabilities_use_loopback_metadata_without_generation(self):
         model = {"model_info": {"general.architecture": "demo", "demo.context_length": 16384}}
         with patch.object(Ollama, "_request", side_effect=[{"version": "0.40.21"}, {"models": [LOCAL_MODEL]}, model]) as request:

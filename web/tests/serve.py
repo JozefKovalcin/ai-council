@@ -29,7 +29,7 @@ class FixtureModel:
 def fixture_ollama(model="", *, timeout=120, context=8192, check_cancelled=None):
     class LocalFixture(FixtureModel):
         def models(self):
-            return [{"name": "browser-test-model"}]
+            return [{"name": tag} for tag in ("browser-test-model", "gemma4:12b", "gpt-oss:20b")]
 
         def generate(self, prompt, *, format_schema=None, on_text=None):
             inputs = json.loads(prompt)["input"]
@@ -45,6 +45,8 @@ def fixture_ollama(model="", *, timeout=120, context=8192, check_cancelled=None)
                     for target in inputs["targets"]
                 ]}
                 return Generation(json.dumps(report), "browser-test-model", {})
+            if model in ("gemma4:12b", "gpt-oss:20b"):
+                return Generation('{"findings":[]}' if format_schema else "Validate CSV offline.", model, {})
             output = super().generate(prompt, format_schema=format_schema)
             if format_schema is None:
                 chunk = len(output.text) // 2
@@ -91,6 +93,16 @@ def seed(database: Path):
         entries = manual_requirements(["Validate CSV offline", "Leave the source unchanged."])
         session_id = store.prepare(task, "browser-test-model", entries)
         prompt = 'Validate CSV offline. Treat <img src=x onerror=alert(1)> as literal input.'
+        review = json.dumps({"findings": [{
+            "category": "requirement_gap", "severity": "important", "requirement_ids": ["R002"],
+            "source": "task", "quote": "without changing the source",
+            "summary": "Check the <mark>source preservation</mark> requirement.",
+            "recommendation": "Add a read-only fixture.",
+        }]})
+        rebuttal = json.dumps({"responses": [{
+            "finding_id": "F001", "decision": "unresolved", "reason": "Needs a read-only fixture.",
+            "source": "none", "quote": "",
+        }]})
         assessment = (
             '{"assessments":['
             '{"target_id":"task","status":"partial","reason":"The prompt covers offline validation.",'
@@ -103,7 +115,7 @@ def seed(database: Path):
             task, "browser-test-model", None, hybrid=False, workflow_version=3, prepared_id=session_id, revision=1,
         ) as (_, save):
             run_council(
-                task, FixtureModel("Proposal", '{"findings":[]}', prompt, assessment),
+                task, FixtureModel("Proposal", review, rebuttal, prompt, assessment),
                 checkpoint=save, requirements=entries, workflow_version=3,
             )
 

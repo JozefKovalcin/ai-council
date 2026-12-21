@@ -1,12 +1,14 @@
 from contextlib import closing
+import json
 import sqlite3
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from ai_council.preset_run import preset_stage_key, run_local_preset
 from ai_council.providers import Generation, ProviderError
 from ai_council.sessions import DATABASE, SCHEMA_VERSION, SessionPaused, open_history, open_store
-from ai_council.workflow import run_council
+from ai_council.workflow import LOCAL_ONLY_PRESET_WORKFLOW, PROBLEM_SOLVING_WORKFLOW, run_council, stage_order
 
 
 class FixtureProvider:
@@ -21,6 +23,78 @@ class FixtureProvider:
 
 
 class SessionTests(unittest.TestCase):
+    def test_problem_solving_keeps_unsupported_citations_separate_in_history(self):
+        path = Path(self.enterContext(TemporaryDirectory(dir=Path.cwd()))) / "council.db"
+        task = "Compare offline validation options."
+        review = json.dumps({"findings": [{
+            "category": "requirement_gap", "severity": "critical", "requirement_ids": [],
+            "source": "task", "quote": "Invented task excerpt", "summary": "Check the offline path.",
+            "recommendation": "Test with no network.",
+        }]})
+        assessment = '{"assessments":[{"target_id":"task","status":"covered",' \
+                     '"reason":"Included.","quote":"Invented coverage excerpt"}]}'
+        model = FixtureProvider("Draft", review, "Prefer streaming validation.", assessment)
+        with open_store(path) as store:
+            with store.session(
+                task, "gpt-oss:20b", None, hybrid=False, workflow_version=PROBLEM_SOLVING_WORKFLOW,
+                pin_local_budget=True,
+            ) as (session_id, save):
+                result = run_council(task, model, checkpoint=save, workflow_version=PROBLEM_SOLVING_WORKFLOW)
+            saved = store.get(session_id)
+        self.assertEqual(saved["status"], "complete")
+        self.assertEqual(saved["findings"], [])
+        self.assertEqual(saved["rejected_findings"], result["rejected_findings"])
+        self.assertEqual(saved["final_verification"]["status"], "unresolved")
+        self.assertEqual(saved["final"], "Prefer streaming validation.")
+
+    def test_local_only_preset_checkpoints_resume_without_repeating_calls(self):
+        path = Path(self.enterContext(TemporaryDirectory(dir=Path.cwd()))) / "council.db"
+        task = "Design a parser."
+        models = []
+
+        def dispatch_with(save):
+            def dispatch(stage, _prompt, _schema, _timeout):
+                attempt = save.reserve_local(preset_stage_key(stage))
+                models.append(stage.model)
+                response = {
+                    "cross_examination": '{"findings":[]}',
+                    "final_verification": '{"assessments":[{"target_id":"task","status":"covered",'
+                                          '"reason":"Parser specified.","quote":"Write a parser."}]}',
+                }.get(stage.node, "Write a parser.")
+                return Generation(response, stage.model, {}), attempt
+            return dispatch
+
+        with open_store(path) as store, self.assertRaises(SessionPaused):
+            with store.session(
+                task, "gemma4:12b", None, hybrid=False, workflow_version=LOCAL_ONLY_PRESET_WORKFLOW,
+                pin_local_budget=True,
+            ) as (session_id, save):
+                def pause_after_dispatch(stage, prompt, schema, timeout):
+                    result = dispatch_with(save)(stage, prompt, schema, timeout)
+                    with open_store(path) as control:
+                        self.assertTrue(control.request_pause(session_id))
+                    return result
+
+                run_local_preset(task, pause_after_dispatch, checkpoint=save)
+
+        with open_store(path) as store:
+            paused = store.get(session_id)
+            self.assertEqual(paused["status"], "paused")
+            self.assertEqual(paused["local_usage"]["remaining"], 9)
+            with store.resume(session_id) as (saved, save):
+                run_local_preset(task, dispatch_with(save), checkpoint=save, completed_steps=saved["steps"])
+            completed = store.get(session_id)
+            self.assertEqual(completed["status"], "complete")
+            self.assertEqual(completed["template"], "master_prompt")
+            self.assertEqual(completed["preset"], "local_only")
+            self.assertEqual(completed["final"], "Write a parser.")
+            self.assertEqual(completed["final_verification"]["status"], "covered")
+            self.assertEqual(completed["converged_at_round"], 1)
+            self.assertEqual(tuple(step["stage"] for step in completed["steps"]),
+                             stage_order(False, LOCAL_ONLY_PRESET_WORKFLOW))
+            self.assertEqual(completed["local_usage"]["remaining"], 5)
+        self.assertEqual(models, ["gemma4:12b", "gpt-oss:20b", "gpt-oss:20b", "gemma4:12b", "gpt-oss:20b"])
+
     def test_pause_commits_checkpoint_and_resumes_once_with_pinned_context(self):
         path = Path(self.enterContext(TemporaryDirectory(dir=Path.cwd()))) / "council.db"
         with open_store(path) as store, self.assertRaises(SessionPaused):

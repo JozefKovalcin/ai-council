@@ -23,3 +23,8 @@
 .registry-revision { display: flex; align-items: center; gap: .4rem; font-size: .85rem; }
 .registry-list { margin: .55rem 0; }
 .registry-list > li { padding: .45rem 0; border-top: 1px solid var(--line); }
+.registry-comparison { width: 100%; margin-top: .8rem; table-layout: fixed; border-collapse: collapse; font-size: .87rem; }
+.registry-comparison caption { padding: .4rem 0; text-align: left; font-weight: 650; }
+.registry-comparison th, .registry-comparison td { padding: .4rem .5rem; border-top: 1px solid var(--line); text-align: left; vertical-align: top; }
+.registry-comparison th:first-child { width: 26%; }
+.registry-comparison td { white-space: pre-wrap; overflow-wrap: anywhere; }

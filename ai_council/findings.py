@@ -39,7 +39,7 @@ def _unique_keys(pairs):
     return value
 
 
-def parse_review(raw, inputs):
+def parse_review(raw, inputs, *, sources=_SOURCES, citation_rejections=None):
     known_ids = {entry["id"] for entry in inputs.get("requirements", ())}
     try:
         body = json.loads(raw, object_pairs_hook=_unique_keys)
@@ -67,11 +67,15 @@ def parse_review(raw, inputs):
             if not valid:
                 raise ProviderError("A finding has missing or oversized text.")
         source = item["source"]
-        if source not in _SOURCES or item["quote"] not in inputs.get(source, ""):
-            raise ProviderError("A finding quote does not match an available task or proposal.")
         ids = item["requirement_ids"]
         if not isinstance(ids, list) or not all(isinstance(value, str) and value in known_ids for value in ids):
             raise ProviderError("A finding cites an unknown requirement.")
+        if source not in sources or item["quote"] not in inputs.get(source, ""):
+            reason = "A finding quote does not match an available task or proposal."
+            if citation_rejections is None:
+                raise ProviderError(reason)
+            citation_rejections.append({"summary": item["summary"], "reason": reason})
+            continue
         key = (
             item["category"], item["severity"], source, item["quote"], frozenset(ids),
             item["summary"], item["recommendation"],
@@ -86,7 +90,16 @@ def parse_review(raw, inputs):
     return validated
 
 
-def findings_report(steps, task, requirements):
+def review_details(raw, inputs, *, quarantine=False):
+    rejected = [] if quarantine else None
+    valid = parse_review(raw, inputs, citation_rejections=rejected)
+    return {
+        "findings": valid,
+        **({"rejected_findings": [{**item, "round": 1} for item in rejected]} if rejected else {}),
+    }
+
+
+def findings_report(steps, task, requirements, *, quarantine=False):
     review = next((step for step in steps if step["stage"] == "cross_examination" and "findings" in step), None)
     if review is None:
         return {}
@@ -95,12 +108,12 @@ def findings_report(steps, task, requirements):
     inputs = {"task": task, "requirements": requirements}
     inputs.update({step["stage"]: step["text"] for step in steps if step["stage"] in _SOURCES[1:]})
     try:
-        findings = parse_review(review["text"], inputs)
+        details = review_details(review["text"], inputs, quarantine=quarantine)
     except ProviderError as error:
         raise ProviderError(f"The stored review is invalid. {error}") from None
-    if findings != review["findings"]:
+    if details["findings"] != review["findings"] or details.get("rejected_findings") != review.get("rejected_findings"):
         raise ProviderError("The stored review does not match its saved findings.")
     return {
-        "findings": findings,
-        "unresolved_assumptions": [item for item in findings if item["classification"] == "assumption"],
+        **details,
+        "unresolved_assumptions": [item for item in details["findings"] if item["classification"] == "assumption"],
     }

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { useHistoryRequest } from './history'
 import { ContextPicker } from './ProjectContext'
+import { WorkflowPresetPreview } from './WorkflowPresetPreview'
 
 const taskLimit = 3000
 const textEncoder = new TextEncoder()
@@ -47,25 +48,30 @@ export function NewSession({ onStarted }: { onStarted: (id: string) => void }) {
     const data = new FormData(event.currentTarget)
     const snapshot = data.get('context_snapshot_id')
     setError('')
+    const body = preparing ? { task, model, requirements } : {
+      task, model, context, mode, template: data.get('template'),
+      ...(snapshot ? { context_snapshot_id: Number(snapshot) } : {}),
+    }
+    const message = await start(preparing ? '/api/sessions/prepare' : '/api/sessions', body)
+    if (message) setError(message)
+  }
+
+  async function start(url: string, body: object) {
     setSubmitting(true)
     try {
-      const response = await fetch(preparing ? '/api/sessions/prepare' : '/api/sessions', {
+      const response = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(preparing ? { task, model, requirements } : {
-          task, model, context, mode, template: data.get('template'),
-          ...(snapshot ? { context_snapshot_id: Number(snapshot) } : {}),
-        }),
+        body: JSON.stringify(body),
       })
       if (!response.ok) {
         const problem = await response.json() as { detail?: unknown }
-        setError(typeof problem.detail === 'string' ? problem.detail : 'The session could not be started.')
-        return
+        return typeof problem.detail === 'string' ? problem.detail : 'The session could not be started.'
       }
       const result = await response.json() as { id: string }
       if (active.current && window.location.hash === '#new') onStarted(result.id)
     } catch {
-      setError('The start response was lost. Refresh session history before trying again.')
+      return 'The start response was lost. Refresh session history before trying again.'
     } finally {
       setSubmitting(false)
     }
@@ -126,6 +132,8 @@ export function NewSession({ onStarted }: { onStarted: (id: string) => void }) {
           </button>
         </fieldset>
       </form>
+      <WorkflowPresetPreview taskLimit={taskLimit} submitting={submitting}
+        onStart={(task) => start('/api/sessions/preset', { preset: 'local_only', task })} />
     </div>
   )
 }

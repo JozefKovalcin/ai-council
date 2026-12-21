@@ -3,6 +3,8 @@ import { CloudReview } from './CloudReview'
 
 type Preview = {
   stage: string | null
+  provider: 'ollama' | 'codex' | null
+  model: string | null
   text: string
   elapsed_seconds: number
   cancelling: boolean
@@ -11,8 +13,8 @@ type Preview = {
   cloud_review: boolean
 }
 
-export function LiveProgress({ id, stages, pausing: savedPausing }: {
-  id: string; stages: Record<string, string>; pausing: boolean
+export function LiveProgress({ id, stageLabel, pausing: savedPausing }: {
+  id: string; stageLabel: (stage: string) => string; pausing: boolean
 }) {
   const [preview, setPreview] = useState<Preview>()
   const [requesting, setRequesting] = useState(false)
@@ -68,8 +70,11 @@ export function LiveProgress({ id, stages, pausing: savedPausing }: {
       </header>
       <div className="live-body">
         <p className="live-status" role="status">
-          {cancelling ? 'Cancellation requested.' : (pausing ? 'Pausing at the next saved stage.' : (stage ? stages[stage] ?? stage : 'Session in progress.'))}
+          {cancelling ? 'Cancellation requested.' : (pausing ? 'Pausing at the next saved stage.' : (stage ? stageLabel(stage) : 'Session in progress.'))}
         </p>
+        {preview?.provider && preview.model && !cancelling && (
+          <p className="form-note">{preview.provider === 'codex' ? 'Codex' : 'Ollama'} · {preview.model}</p>
+        )}
         {preview && <p className="form-note">Elapsed {preview.elapsed_seconds} s</p>}
         {preview?.cloud_review && stage && !cancelling && !pausing && (
           <CloudReview key={stage} session={id} stage={stage} elapsed={preview.elapsed_seconds} />

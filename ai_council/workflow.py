@@ -5,7 +5,7 @@ from time import monotonic
 import unicodedata
 
 from .final_verification import VERIFICATION_SCHEMA, parse_verification, verification_targets
-from .findings import REVIEW_SCHEMA, findings_report, parse_review
+from .findings import REVIEW_SCHEMA, findings_report, review_details
 from .providers import Generation, ProviderError
 from .rebuttal import REBUTTAL_SCHEMA, parse_rebuttal, rebuttal_report
 
@@ -14,6 +14,7 @@ LEGACY_WORKFLOW = 1
 REBUTTAL_WORKFLOW = 2
 LATEST_WORKFLOW = 3
 PROBLEM_SOLVING_WORKFLOW = 4
+LOCAL_ONLY_PRESET_WORKFLOW = 5
 TEMPLATE_WORKFLOWS = {"master_prompt": LATEST_WORKFLOW, "problem_solving": PROBLEM_SOLVING_WORKFLOW}
 _REVISION_STAGES = ("rebuttal", "revision")
 CLOUD_STAGES = ("codex_proposal", "synthesis")
@@ -30,7 +31,7 @@ _PROBLEM_PROPOSAL = (
 
 
 def has_final_verification(workflow_version):
-    return workflow_version in (LATEST_WORKFLOW, PROBLEM_SOLVING_WORKFLOW)
+    return workflow_version in (LATEST_WORKFLOW, PROBLEM_SOLVING_WORKFLOW, LOCAL_ONLY_PRESET_WORKFLOW)
 
 
 def workflow_template(workflow_version):
@@ -38,6 +39,12 @@ def workflow_template(workflow_version):
 
 
 def stage_order(hybrid, workflow_version=LEGACY_WORKFLOW):
+    if workflow_version == LOCAL_ONLY_PRESET_WORKFLOW:
+        from .preset_run import preset_stage_key, preset_steps
+
+        if hybrid:
+            raise ValueError("The Local Only preset cannot use Codex.")
+        return tuple(preset_stage_key(stage) for stage in preset_steps())
     if workflow_version not in (LEGACY_WORKFLOW, REBUTTAL_WORKFLOW) and not has_final_verification(workflow_version):
         raise ValueError("Unsupported council workflow version.")
     proposals = ("ollama_proposal", "codex_proposal") if hybrid else ("ollama_proposal",)
@@ -51,17 +58,25 @@ def pending_cloud_stages(hybrid, completed):
 
 
 def local_generation_stages(hybrid, workflow_version, *, include_optional=True):
+    order = stage_order(hybrid, workflow_version)
+    if workflow_version == LOCAL_ONLY_PRESET_WORKFLOW and not include_optional:
+        from .preset_run import preset_stage_key, preset_steps
+
+        return tuple(
+            preset_stage_key(stage) for stage in preset_steps()
+            if stage.node not in _REVISION_STAGES and (stage.round is None or stage.round == 1)
+        )
     excluded = set(CLOUD_STAGES) if hybrid else set()
     if not include_optional:
         excluded.update(_REVISION_STAGES)
-    return tuple(stage for stage in stage_order(hybrid, workflow_version) if stage not in excluded)
+    return tuple(stage for stage in order if stage not in excluded)
 
 
 def minimum_local_calls_remaining(steps, hybrid, workflow_version):
     completed = {step["stage"]: step for step in steps}
     required = local_generation_stages(hybrid, workflow_version, include_optional=False)
     minimum = sum(stage not in completed for stage in required)
-    if workflow_version >= REBUTTAL_WORKFLOW:
+    if REBUTTAL_WORKFLOW <= workflow_version < LOCAL_ONLY_PRESET_WORKFLOW:
         review = completed.get("cross_examination", {})
         rebuttal = completed.get("rebuttal", {})
         minimum += "rebuttal" not in completed and any(
@@ -80,7 +95,10 @@ def completed_stages(checkpoints, hybrid, workflow_version=LEGACY_WORKFLOW, *, c
         raise ValueError("The workflow checkpoint sequence is already complete or invalid.")
     for stage, checkpoint in zip(order, checkpoints):
         providers = ("codex",) if hybrid and stage in CLOUD_STAGES else ("ollama",)
-        if stage in _REVISION_STAGES:
+        if stage in _REVISION_STAGES or (
+            workflow_version == LOCAL_ONLY_PRESET_WORKFLOW
+            and stage.partition(":")[0] in ("cross_examination", *_REVISION_STAGES)
+        ):
             providers += ("system",)
         if (
             not isinstance(checkpoint, dict) or checkpoint.get("stage") != stage or checkpoint.get("provider") not in providers
@@ -135,6 +153,8 @@ def run_council(task, local, cloud=None, preview_cloud=None, *, checkpoint=None,
                 completed_steps=(), before_cloud=None, before_local=None, workflow_version=LEGACY_WORKFLOW, hybrid=None,
                 on_stage=None, on_text=None, project_context=None, check_local_budget=None):
     validate_task(task)
+    if workflow_version == LOCAL_ONLY_PRESET_WORKFLOW:
+        raise ValueError("The Local Only preset requires the preset runner.")
     hybrid = cloud is not None if hybrid is None else hybrid
     if project_context is not None and hybrid and project_context["scope"] != "cloud_allowed":
         raise ValueError("Local-only project context cannot enter a hybrid workflow.")
@@ -223,9 +243,9 @@ def run_council(task, local, cloud=None, preview_cloud=None, *, checkpoint=None,
         "Use only requirement IDs supplied in the registry, or an empty array when none apply.",
         proposals,
         schema=REVIEW_SCHEMA,
-        validate=lambda text: {"findings": parse_review(text, proposals)},
+        validate=lambda text: review_details(text, proposals, quarantine=problem_solving),
     )
-    report = findings_report(steps, task, requirements or ())
+    report = findings_report(steps, task, requirements or (), quarantine=problem_solving)
     review_input = review["text"]
     if "findings" in report:
         review_input = [{key: value for key, value in item.items() if key != "quote"} for item in report["findings"]]
@@ -308,7 +328,9 @@ def run_council(task, local, cloud=None, preview_cloud=None, *, checkpoint=None,
                 ("synthesized_answer" if problem_solving else "synthesized_prompt"): final["text"],
             },
             schema=VERIFICATION_SCHEMA,
-            validate=lambda text: {"final_verification": parse_verification(text, targets, final["text"])},
+            validate=lambda text: {"final_verification": parse_verification(
+                text, targets, final["text"], downgrade_invalid_citations=problem_solving,
+            )},
         )
         report["final_verification"] = verification["final_verification"]
     return {

@@ -9,6 +9,7 @@ export type Session = {
   codex_model: string | null
   created_at: string
   template: 'master_prompt' | 'problem_solving'
+  preset: 'local_only' | null
 }
 
 export type Checkpoint = {
@@ -18,6 +19,10 @@ export type Checkpoint = {
   model: string | null
   seconds: number | null
   usage: Record<string, number> | null
+  node: string | null
+  agent_slot: string | null
+  round: number | null
+  skip_reason: string | null
 }
 
 type Assessment = {
@@ -34,10 +39,36 @@ export type Coverage = {
   unresolved_targets: string[]
 }
 
+export type SavedFinding = {
+  id: string
+  category: 'requirement_gap' | 'contradiction' | 'assumption' | 'unsupported_claim' | 'technical_risk' | 'tradeoff'
+  severity: 'critical' | 'important' | 'minor'
+  classification: 'assumption' | 'unverified'
+  summary: string
+  recommendation: string
+  source: string
+  quote: string
+  requirement_ids: string[]
+  round: number | null
+}
+
+export type SavedRebuttal = {
+  finding_id: string
+  decision: 'accept' | 'reject' | 'unresolved'
+  reason: string
+  proposal_author: string
+  responded_by: string | null
+  source: string
+  quote: string
+}
+
 export type SessionDetail = Session & {
   final: string | null
   steps: Checkpoint[]
   final_verification: Coverage | null
+  findings: SavedFinding[]
+  rebuttals: SavedRebuttal[]
+  rejected_findings: { summary: string; reason: string; round: number }[]
   stale_stages: string[]
   live: boolean
   recovery_required: boolean
@@ -45,6 +76,8 @@ export type SessionDetail = Session & {
   local_budget: { limit: number | null; charged: number | null; remaining: number | null; recorded: number }
   local_budget_blocked: boolean
   approval_expired: boolean
+  preset_expired: boolean
+  converged_at_round: number | null
   execution: { execution_revision: number; state_revision: number; context: number | null; timeout: number | null }
   resumable: boolean
 }

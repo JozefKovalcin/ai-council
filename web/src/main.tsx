@@ -1,6 +1,6 @@
 import { StrictMode, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import type { Checkpoint, Coverage, Session, SessionDetail } from './history'
+import type { Checkpoint, Coverage, SavedFinding, SavedRebuttal, Session, SessionDetail } from './history'
 import { useHistoryRequest, useHistoryRoute } from './history'
 import { NewSession } from './NewSession'
 import { AgentManager } from './AgentManager'
@@ -13,6 +13,7 @@ import './style.css'
 const stages: Record<string, string> = {
   ollama_proposal: 'Local proposal',
   codex_proposal: 'Codex proposal',
+  independent_proposals: 'Independent proposal',
   cross_examination: 'Cross-examination',
   rebuttal: 'Rebuttal',
   revision: 'Proposal revision',
@@ -24,6 +25,15 @@ const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', tim
 const duration = new Intl.NumberFormat(undefined, { maximumFractionDigits: 3 })
 const isRunning = (item: SessionDetail) => item.status === 'running' || item.status === 'pausing'
 const detailStatus = (item: SessionDetail) => item.recovery_required ? 'recovery needed' : item.status
+
+function stageLabel(stage: string, checkpoint?: Checkpoint) {
+  const [node, rawRound, slot] = stage.split(':')
+  const round = checkpoint?.round ?? Number(rawRound)
+  const agent = checkpoint?.agent_slot ?? slot
+  return (stages[checkpoint?.node ?? node] ?? stage)
+    + (round ? ` · Round ${round}` : '')
+    + (agent ? ` · ${agent.replaceAll('-', ' ')}` : '')
+}
 
 function taskTitle(task: string) {
   const line = task.trim().split(/\r?\n/, 1)[0]
@@ -57,6 +67,77 @@ function CoverageReport({ report }: { report: Coverage }) {
             {entry.quote && <blockquote>{entry.quote}</blockquote>}
           </li>
         ))}
+      </ul>
+    </section>
+  )
+}
+
+const decisionLabels = { accept: 'Accepted', reject: 'Rejected', unresolved: 'Unresolved' }
+
+function sourceLabel(source: string) {
+  return source === 'task' ? 'Original task' : stageLabel(source)
+}
+
+function FindingsReport({ findings, rebuttals, onSelectRequirement }: {
+  findings: SavedFinding[]; rebuttals: SavedRebuttal[]; onSelectRequirement: (id: string) => void
+}) {
+  if (!findings.length) return null
+
+  const responsesByFinding = new Map<string, SavedRebuttal[]>()
+  for (const rebuttal of rebuttals) {
+    const responses = responsesByFinding.get(rebuttal.finding_id) ?? []
+    responses.push(rebuttal)
+    responsesByFinding.set(rebuttal.finding_id, responses)
+  }
+
+  return (
+    <section className="sheet" aria-labelledby="findings-title">
+      <header className="section-heading">
+        <h3 id="findings-title">Review findings</h3>
+      </header>
+      <ul className="assessment-list">
+        {findings.map((finding) => {
+          const responses = responsesByFinding.get(finding.id)
+          return (
+            <li key={finding.id}>
+              <header>
+                <strong>{finding.id} · {finding.category.replaceAll('_', ' ')}</strong>
+                <Status value={finding.severity} />
+              </header>
+              <p>{finding.summary}</p>
+              <p><strong>Recommendation</strong> {finding.recommendation}</p>
+              {(finding.round !== null || finding.requirement_ids.length > 0) && (
+                <div className="session-actions">
+                  {finding.round !== null && <span className="form-note">Round {finding.round}</span>}
+                  {finding.requirement_ids.map((id) => (
+                    <button className="button quiet" type="button" key={id}
+                      aria-label={`Open requirement ${id}`} onClick={() => onSelectRequirement(id)}>{id}</button>
+                  ))}
+                </div>
+              )}
+              <blockquote>{finding.quote}<footer>{sourceLabel(finding.source)}</footer></blockquote>
+              {responses && (
+                <ul className="finding-decisions" aria-label="Rebuttal decisions">
+                  {responses.map((response) => {
+                    const author = response.responded_by ?? response.proposal_author
+                    const label = providers[author] ?? author.replaceAll('-', ' ')
+                    return (
+                      <li key={response.proposal_author}>
+                        <p><strong>{decisionLabels[response.decision]}</strong>
+                          {' · '}{response.responded_by === null ? `No response from ${label}` : label}
+                        </p>
+                        <p>{response.reason}</p>
+                        {response.quote && (
+                          <blockquote>{response.quote}<footer>{sourceLabel(response.source)}</footer></blockquote>
+                        )}
+                      </li>
+                    )
+                  })}
+                </ul>
+              )}
+            </li>
+          )
+        })}
       </ul>
     </section>
   )
@@ -132,11 +213,17 @@ function Prompt({ text, exportSessionId, answer }: { text: string; exportSession
 }
 
 function SavedCheckpoint({ step, stale }: { step: Checkpoint; stale: boolean }) {
+  const skipReasons: Record<string, string> = {
+    no_new_findings: 'The previous review found no new issues.',
+    no_assigned_findings: 'There were no findings assigned to this author.',
+    no_accepted_findings: 'There were no accepted findings to revise.',
+    local_budget: 'Remaining calls were reserved for required stages.',
+  }
   return (
     <li>
       <details>
         <summary>
-          <span>{stages[step.stage] ?? step.stage}</span>
+          <span>{stageLabel(step.stage, step)}</span>
           <span className="step-meta">
             {step.provider && (providers[step.provider] ?? step.provider)}
             {step.seconds !== null && step.provider !== 'system' && ` • ${duration.format(step.seconds)} s`}
@@ -144,6 +231,7 @@ function SavedCheckpoint({ step, stale }: { step: Checkpoint; stale: boolean }) 
           </span>
         </summary>
         {step.model && <p className="message">{step.model}</p>}
+        {step.skip_reason && <p className="message">{skipReasons[step.skip_reason]}</p>}
         <pre className="plain-text">{step.text}</pre>
         {step.usage && Object.keys(step.usage).length > 0 && (
           <dl className="usage">
@@ -159,6 +247,7 @@ function SavedCheckpoint({ step, stale }: { step: Checkpoint; stale: boolean }) 
 
 function SessionView({ item, onChanged }: { item: SessionDetail; onChanged: () => void }) {
   const [view, setView] = useState<'summary' | 'requirements' | 'evidence'>(item.status === 'draft' ? 'requirements' : 'summary')
+  const [focusedRequirement, setFocusedRequirement] = useState<string>()
   const [requesting, setRequesting] = useState(false)
   const [actionError, setActionError] = useState('')
   const prompt = item.final ?? item.steps.find((step) => step.stage === 'synthesis')?.text
@@ -167,6 +256,11 @@ function SessionView({ item, onChanged }: { item: SessionDetail; onChanged: () =
   const hasUnmatchedCloudAttempt = item.cloud_budget?.attempted_stages.some(
     (stage) => !item.steps.some((step) => step.stage === stage && step.provider === 'codex'),
   )
+
+  function showView(next: typeof view) {
+    setFocusedRequirement(undefined)
+    setView(next)
+  }
 
   async function requestAction(action: 'resume' | 'cancel') {
     setRequesting(true)
@@ -182,7 +276,7 @@ function SessionView({ item, onChanged }: { item: SessionDetail; onChanged: () =
       }
       const response = await fetch(`/api/sessions/${item.id}/${action}`, request)
       if (response.status === 202) onChanged()
-      else if (response.status === 409) {
+      else if (response.status === 409 || response.status === 422) {
         const conflict: { detail?: string } = await response.json()
         setActionError(conflict.detail ?? 'The session state changed. Refresh and retry.')
       } else setActionError(`Could not ${action} this session.`)
@@ -196,9 +290,10 @@ function SessionView({ item, onChanged }: { item: SessionDetail; onChanged: () =
   return (
     <>
       <header className="detail-heading">
-        <div className="detail-meta"><span>{item.mode === 'hybrid' ? 'Hybrid run' : 'Local run'}</span><Status value={detailStatus(item)} /><span>{sessionDate(item.created_at)}</span></div>
+        <div className="detail-meta"><span>{item.preset ? 'Local Only preset' : item.mode === 'hybrid' ? 'Hybrid run' : 'Local run'}</span><Status value={detailStatus(item)} /><span>{sessionDate(item.created_at)}</span></div>
         <h2>{title}</h2>
-        <p className="model-line">{[item.local_model, item.codex_model].filter(Boolean).join(' + ')}</p>
+        <p className="model-line">{item.preset ? [...new Set(item.steps.flatMap((step) => step.model ? [step.model] : []))].join(' + ')
+          : [item.local_model, item.codex_model].filter(Boolean).join(' + ')}</p>
         {item.cloud_budget && <p className="form-note">Codex attempts {item.cloud_budget.attempted_stages.length} / {item.cloud_budget.limit}</p>}
         {item.local_budget?.limit != null && <p className="form-note">Ollama calls charged {item.local_budget.charged} / {item.local_budget.limit}</p>}
         {title !== item.task.trim() && (
@@ -207,18 +302,21 @@ function SessionView({ item, onChanged }: { item: SessionDetail; onChanged: () =
       </header>
       <nav className="session-actions registry-navigation" aria-label="Session views">
         <button type="button" className={`button ${view === 'summary' ? '' : 'quiet'}`} aria-pressed={view === 'summary'}
-          onClick={() => setView('summary')}>Overview</button>
+          onClick={() => showView('summary')}>Overview</button>
         <button type="button" className={`button ${view === 'requirements' ? '' : 'quiet'}`} aria-pressed={view === 'requirements'}
-          onClick={() => setView('requirements')}>Requirements</button>
+          onClick={() => showView('requirements')}>Requirements</button>
         <button type="button" className={`button ${view === 'evidence' ? '' : 'quiet'}`} aria-pressed={view === 'evidence'}
-          onClick={() => setView('evidence')}>Evidence</button>
+          onClick={() => showView('evidence')}>Evidence</button>
       </nav>
-      {view !== 'summary' ? <RegistryWorkspace id={item.id} view={view} onApproved={onChanged} /> : <>
+      {view !== 'summary' ? <RegistryWorkspace id={item.id} view={view} onApproved={onChanged}
+        focusedRequirement={focusedRequirement} /> : <>
       {isRunning(item) && !item.recovery_required && (item.live
-        ? <LiveProgress id={item.id} stages={stages} pausing={item.status === 'pausing'} />
+        ? <LiveProgress id={item.id} stageLabel={stageLabel} pausing={item.status === 'pausing'} />
         : <p className="run-progress" role="status">Session in progress. Saved stages update automatically.</p>)}
       {item.recovery_required && <p className="coverage-note stale" role="alert">The previous worker stopped before its final status could be saved.</p>}
       {item.approval_expired && <p className="coverage-note stale">Codex approval expired.</p>}
+      {item.preset_expired && <p className="coverage-note stale">The Local Only session time limit expired. Start a new session.</p>}
+      {item.converged_at_round !== null && <p className="message">Review round {item.converged_at_round} found no new issues.</p>}
       {(item.resumable || paused) && (
         <div className="session-actions recovery-actions">
           {item.resumable && <button className="button" type="button" disabled={requesting}
@@ -230,13 +328,29 @@ function SessionView({ item, onChanged }: { item: SessionDetail; onChanged: () =
       {actionError && <p className="coverage-note stale" role="alert">{actionError}</p>}
       {!isRunning(item) && hasUnmatchedCloudAttempt && <p className="coverage-note stale">A Codex attempt has no saved result. Start a newly authorized session to continue.</p>}
       {item.local_budget_blocked && <p className="coverage-note stale">The remaining Ollama calls cannot finish this run. Start a new session to continue.</p>}
-      {!item.local_budget_blocked && !item.resumable && item.mode === 'local' && item.stale_stages.length === 0 && (item.recovery_required || ['failed', 'interrupted', 'cancelled'].includes(item.status)) && (
+      {!item.preset && !item.local_budget_blocked && !item.resumable && item.mode === 'local' && item.stale_stages.length === 0 && (item.recovery_required || ['failed', 'interrupted', 'cancelled'].includes(item.status)) && (
         <p className="coverage-note stale">To continue from saved stages, run <code>python -m ai_council resume {item.id}</code> from PowerShell.</p>
       )}
       {item.stale_stages.length > 0 && <p className="coverage-note stale">Requirements changed after this run. Saved results reflect the earlier revision.</p>}
       {prompt && <Prompt text={prompt} exportSessionId={item.final !== null ? item.id : undefined}
         answer={item.template === 'problem_solving'} />}
       {item.final_verification && <CoverageReport report={item.final_verification} />}
+      <FindingsReport findings={item.findings} rebuttals={item.rebuttals} onSelectRequirement={(id) => {
+        setFocusedRequirement(id)
+        setView('requirements')
+      }} />
+      {item.rejected_findings.length > 0 && (
+        <section className="sheet" aria-labelledby="rejected-findings-title">
+          <header className="section-heading">
+            <h3 id="rejected-findings-title">Review claims without a matching quote</h3>
+          </header>
+          <ul className="assessment-list">
+            {item.rejected_findings.map((finding, index) => (
+              <li key={index}><p>{finding.summary}</p><p className="form-note">Round {finding.round} · {finding.reason}</p></li>
+            ))}
+          </ul>
+        </section>
+      )}
       <section className="checkpoints" aria-labelledby="checkpoints-title">
         <h3 id="checkpoints-title">Saved stages <span>{item.steps.length}</span></h3>
         {item.steps.length === 0 && <p className="message">This session has no saved stages yet.</p>}
@@ -318,7 +432,7 @@ function App() {
                   <li key={row.id}>
                     <a className="session-link" href={`#session/${row.id}`} aria-current={row.id === id ? 'location' : undefined} onClick={focusDetail}>
                       <strong>{taskTitle(row.task)}</strong>
-                      <span className="session-meta"><span>{row.mode === 'hybrid' ? 'Hybrid' : 'Local'}</span><Status value={active?.id === row.id ? detailStatus(active) : row.status} /></span>
+                      <span className="session-meta"><span>{row.preset ? 'Local Only preset' : row.mode === 'hybrid' ? 'Hybrid' : 'Local'}</span><Status value={active?.id === row.id ? detailStatus(active) : row.status} /></span>
                       <span className="saved-at">{sessionDate(row.created_at)}</span>
                     </a>
                   </li>

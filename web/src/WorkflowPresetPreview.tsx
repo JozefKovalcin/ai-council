@@ -1,0 +1,163 @@
+import { useEffect, useRef, useState } from 'react'
+
+const presets = [
+  ['quick', 'Quick'],
+  ['balanced', 'Balanced'],
+  ['deep', 'Deep'],
+  ['technical', 'Technical'],
+  ['local_only', 'Local Only'],
+] as const
+
+const stageNames: Record<string, string> = {
+  independent_proposals: 'Independent proposal',
+  cross_examination: 'Cross-examination',
+  rebuttal: 'Rebuttal',
+  revision: 'Revision',
+  synthesis: 'Synthesis',
+  final_verification: 'Final verification',
+}
+
+type Plan = {
+  stages: {
+    id: string
+    node: string
+    round: number | null
+    agent_slot: string
+    provider: 'ollama' | 'codex'
+    model: string
+    context_budget: number
+    timeout: number
+    max_retries: number
+  }[]
+  limits: { session_timeout: number }
+  planned_local_calls: number
+  planned_cloud_calls: number
+}
+
+type Preview =
+  | { status: 'idle' | 'loading' }
+  | { status: 'error'; message: string }
+  | { status: 'ready'; plan: Plan; executable: boolean }
+
+type Props = {
+  taskLimit: number
+  submitting: boolean
+  onStart: (task: string) => Promise<string | undefined>
+}
+
+export function WorkflowPresetPreview({ taskLimit, submitting, onStart }: Props) {
+  const [preset, setPreset] = useState('balanced')
+  const [preview, setPreview] = useState<Preview>({ status: 'idle' })
+  const pending = useRef<AbortController | null>(null)
+
+  useEffect(() => () => pending.current?.abort(), [])
+
+  async function loadPreview() {
+    if (pending.current) return
+    const request = new AbortController()
+    pending.current = request
+    setPreview({ status: 'loading' })
+    try {
+      const response = await fetch('/api/workflow-plans/preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ preset }),
+        signal: request.signal,
+      })
+      if (!response.ok) throw new Error('Workflow preview failed')
+      const { plan, execution_available } = await response.json() as { plan: Plan; execution_available: boolean }
+      if (!request.signal.aborted) setPreview({ status: 'ready', plan, executable: execution_available })
+    } catch {
+      if (!request.signal.aborted) {
+        setPreview({ status: 'error', message: 'Could not load the workflow preview. Try again.' })
+      }
+    } finally {
+      pending.current = null
+    }
+  }
+
+  const loading = preview.status === 'loading'
+
+  return (
+    <details className="sheet run-form preset-preview">
+      <summary>Explore workflow presets</summary>
+      <p className="message">Review the model assignments and limits before starting a preset.</p>
+      <div className="preset-controls">
+        <label>Workflow preset
+          <select value={preset} disabled={loading || submitting} onChange={(event) => {
+            setPreset(event.currentTarget.value)
+            setPreview({ status: 'idle' })
+          }}>
+            {presets.map(([value, name]) => <option key={value} value={value}>{name}</option>)}
+          </select>
+        </label>
+        <button type="button" className="button quiet" disabled={loading || submitting} onClick={() => void loadPreview()}>
+          Preview preset
+        </button>
+      </div>
+      {loading && <p className="message" role="status">Loading workflow preview…</p>}
+      {preview.status === 'error' && <p className="message" role="alert">{preview.message}</p>}
+      {preview.status === 'ready' && <>
+        <PlanDetails plan={preview.plan} />
+        {preview.executable
+          ? <StartPreset taskLimit={taskLimit} submitting={submitting} onStart={onStart} />
+          : <p className="message">This preset is available for preview.</p>}
+      </>}
+    </details>
+  )
+}
+
+function StartPreset({ taskLimit, submitting, onStart }: Props) {
+  const [task, setTask] = useState('')
+  const [error, setError] = useState('')
+  const bytes = new TextEncoder().encode(task).length
+  const valid = task.trim().length > 0 && bytes <= taskLimit
+
+  return (
+    <form className="preset-result" onSubmit={(event) => {
+      event.preventDefault()
+      if (!valid || submitting) return
+      setError('')
+      void onStart(task).then((message) => setError(message ?? ''))
+    }}>
+      <fieldset disabled={submitting}>
+        <label htmlFor="preset-task">Preset task</label>
+        <textarea id="preset-task" rows={4} required value={task} aria-describedby="preset-task-size"
+          aria-invalid={bytes > taskLimit || undefined} onChange={(event) => setTask(event.currentTarget.value)}
+          placeholder="Describe the outcome and include any requirements for this run." />
+        <p className="form-note" id="preset-task-size">
+          {bytes.toLocaleString()} / {taskLimit.toLocaleString()} UTF-8 bytes
+        </p>
+        {error && <p className="coverage-note stale" role="alert">{error}</p>}
+        <button type="submit" className="button" disabled={!valid || submitting}>
+          {submitting ? 'Starting…' : 'Start Local Only preset'}
+        </button>
+      </fieldset>
+    </form>
+  )
+}
+
+function PlanDetails({ plan }: { plan: Plan }) {
+  return (
+    <div className="preset-result">
+      <p className="form-note" role="status">
+        Up to {plan.planned_local_calls} local calls and {plan.planned_cloud_calls} Codex calls.
+        {' '}Session time limit {plan.limits.session_timeout.toLocaleString()} seconds.
+      </p>
+      <ol className="preset-stages" aria-label="Planned stages">
+        {plan.stages.map((stage) => (
+          <li key={stage.id}>
+            <strong>{stageNames[stage.node] ?? stage.node}{stage.round !== null && ` · Round ${stage.round}`}</strong>
+            <span className="form-note">
+              {stage.agent_slot.replaceAll('-', ' ')} · {stage.provider === 'codex' ? 'Codex' : 'Ollama'} · {stage.model}
+            </span>
+            <span className="form-note">
+              {stage.context_budget.toLocaleString()} context tokens · {stage.timeout} s per attempt
+              {stage.max_retries > 0 && ` · Up to ${stage.max_retries} retries`}
+            </span>
+          </li>
+        ))}
+      </ol>
+    </div>
+  )
+}

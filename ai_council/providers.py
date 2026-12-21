@@ -135,6 +135,7 @@ class Ollama:
         self.timeout = timeout
         self.context = context
         self.check_cancelled = check_cancelled
+        self.request_deadline = None
 
     @property
     def max_prompt_bytes(self) -> int:
@@ -145,12 +146,18 @@ class Ollama:
             self.check_cancelled()
         generation = payload is not None and "prompt" in payload and path == "/api/generate"
         outcome = "ambiguous" if generation else "not_dispatched"
-        connection = http.client.HTTPConnection("127.0.0.1", 11434, timeout=self.timeout)
+        body = json.dumps(payload).encode() if payload is not None else None
+        timeout = self.timeout
+        if self.request_deadline is not None:
+            timeout = min(timeout, self.request_deadline - monotonic())
+            if timeout <= 0:
+                raise ProviderError("The Ollama stage time limit expired.", code="provider_timeout",
+                                    outcome="not_dispatched")
+        connection = http.client.HTTPConnection("127.0.0.1", 11434, timeout=timeout)
         started = monotonic_ns()
         expired = Event()
         timer = None
         try:
-            body = json.dumps(payload).encode() if payload is not None else None
             connection.request(method, path, body=body, headers={"Content-Type": "application/json"})
             connected_socket = connection.sock
 
@@ -161,7 +168,7 @@ class Ollama:
                 except OSError:
                     pass
 
-            remaining = self.timeout - (monotonic_ns() - started) / 1_000_000_000
+            remaining = timeout - (monotonic_ns() - started) / 1_000_000_000
             timer = Timer(max(remaining, 0), interrupt_read)
             timer.daemon = True
             timer.start()

@@ -41,7 +41,7 @@ def verification_targets(requirements, findings):
     ]
 
 
-def parse_verification(raw, targets, synthesis):
+def parse_verification(raw, targets, synthesis, *, downgrade_invalid_citations=False):
     expected = {target["id"]: target["kind"] for target in targets}
     try:
         body = json.loads(raw, object_pairs_hook=_unique_keys)
@@ -64,12 +64,19 @@ def parse_verification(raw, targets, synthesis):
             valid = valid and isinstance(quote, str) and len(quote.encode("utf-8")) <= 500
         except UnicodeEncodeError:
             valid = False
-        if not valid:
+        if not valid and not downgrade_invalid_citations:
             raise ProviderError("A final assessment has missing or oversized text.")
-        if quote and (not quote.strip() or quote not in synthesis):
-            raise ProviderError("A final assessment quote does not match the synthesized prompt.")
-        if status in ("covered", "partial") and not quote:
-            raise ProviderError("A coverage claim needs an exact quote from the synthesized prompt.")
+        citation_error = None
+        if not valid:
+            citation_error = "The final assessment reason or quote was missing or exceeded the text limit."
+        elif quote and (not quote.strip() or quote not in synthesis):
+            citation_error = "A final assessment quote does not match the synthesized prompt."
+        elif status in ("covered", "partial") and not quote:
+            citation_error = "A coverage claim needs an exact quote from the synthesized prompt."
+        if citation_error:
+            if not downgrade_invalid_citations:
+                raise ProviderError(citation_error)
+            item = {**item, "status": "unresolved", "reason": citation_error, "quote": ""}
         assessments[target] = {**item, "kind": expected[target]}
     if set(assessments) != set(expected):
         raise ProviderError("Every verification target needs exactly one assessment.")
@@ -82,7 +89,7 @@ def parse_verification(raw, targets, synthesis):
     }
 
 
-def verification_report(steps, requirements, findings):
+def verification_report(steps, requirements, findings, *, downgrade_invalid_citations=False):
     stages = {step["stage"]: step for step in steps}
     if "final_verification" not in stages:
         return {}
@@ -91,6 +98,7 @@ def verification_report(steps, requirements, findings):
     step = stages["final_verification"]
     report = parse_verification(
         step["text"], verification_targets(requirements, findings), stages["synthesis"]["text"],
+        downgrade_invalid_citations=downgrade_invalid_citations,
     )
     if step["provider"] != "ollama" or step.get("final_verification") != report:
         raise ProviderError("The stored final assessment does not match its saved report.")
