@@ -55,8 +55,155 @@ jobs:
           docker compose config -q
           docker compose -f docker-compose.yml -f docker-compose.ollama.yml config -q
 
-      - name: Build multi-stage Docker image
-        run: docker build -t ai-council-platform:ci .
+      - name: Start full Docker Compose stack and verify E2E observability
+        run: |
+          docker compose up -d --build
+          python - <<'PY'
+          import json
+          import time
+          import urllib.error
+          import urllib.request
+
+          def get(url):
+              with urllib.request.urlopen(url, timeout=5) as resp:
+                  return resp.status, resp.read().decode("utf-8")
+
+          def post_json(url, payload, origin):
+              data = json.dumps(payload).encode("utf-8")
+              req = urllib.request.Request(
+                  url,
+                  data=data,
+                  method="POST",
+                  headers={"Content-Type": "application/json", "Origin": origin},
+              )
+              with urllib.request.urlopen(req, timeout=10) as resp:
+                  return resp.status, json.loads(resp.read().decode("utf-8"))
+
+          def wait_for(desc, fn, timeout=90):
+              deadline = time.time() + timeout
+              last_err = None
+              while time.time() < deadline:
+                  try:
+                      val = fn()
+                      if val:
+                          print(f"OK: {desc}")
+                          return val
+                  except Exception as exc:
+                      last_err = exc
+                  time.sleep(2)
+              raise RuntimeError(f"Timed out waiting for {desc}: {last_err}")
+
+          wait_for(
+              "/readyz ready with mock-ollama",
+              lambda: (
+                  (st := get("http://127.0.0.1:8765/readyz"))[0] == 200
+                  and json.loads(st[1]).get("ollama_version") == "0.40.21-mock"
+              ),
+          )
+          status, html = get("http://127.0.0.1:8765/")
+          assert status == 200 and "<html" in html.lower(), f"Unexpected UI response: {status}"
+          print("OK: UI index served")
+
+          origin = "http://127.0.0.1:8765"
+          st, created = post_json(
+              f"{origin}/api/sessions",
+              {
+                  "task": "Design a deterministic CSV validator that preserves source files read-only.",
+                  "model": "gemma4:12b",
+                  "context": 8192,
+                  "mode": "local",
+                  "template": "master_prompt",
+              },
+              origin,
+          )
+          assert st == 202, f"Session 1 start failed: {st} {created}"
+          sid1 = created["id"]
+          s1 = wait_for(
+              f"session {sid1} complete",
+              lambda: (
+                  data if (data := json.loads(get(f"{origin}/api/sessions/{sid1}")[1]))["status"] == "complete"
+                  else None
+              ),
+          )
+          assert len(s1["steps"]) == 6, f"Expected 6 stages, got {len(s1['steps'])}"
+          assert s1["final_verification"]["status"] == "covered", s1["final_verification"]
+          print("OK: gemma4:12b completed 6 stages with covered verification")
+
+          st, created = post_json(
+              f"{origin}/api/sessions",
+              {
+                  "task": "Design a strict read-only CSV validator.",
+                  "model": "mock-guardrail-fail:demo",
+                  "context": 8192,
+                  "mode": "local",
+                  "template": "master_prompt",
+              },
+              origin,
+          )
+          assert st == 202, f"Session 2 start failed: {st} {created}"
+          sid2 = created["id"]
+          wait_for(
+              f"session {sid2} failed by guardrail",
+              lambda: json.loads(get(f"{origin}/api/sessions/{sid2}")[1])["status"] == "failed",
+          )
+          print("OK: mock-guardrail-fail:demo rejected by citation guardrail")
+
+          st, metrics = get("http://127.0.0.1:8765/metrics")
+          assert st == 200
+          for expected in (
+              "ai_council_ttft_seconds_count",
+              "ai_council_tokens_per_second_count",
+              "ai_council_stage_duration_seconds_count",
+              'guardrail="citation_verbatim"',
+              "ai_council_local_routing_ratio",
+              "ai_council_tokens_total",
+          ):
+              assert expected in metrics, f"Missing metric substring: {expected}"
+          print("OK: /metrics exposes all expected AI platform metrics")
+
+          wait_for(
+              "Prometheus target ai-council up",
+              lambda: any(
+                  t.get("labels", {}).get("job") == "ai-council" and t.get("health") == "up"
+                  for t in json.loads(get("http://127.0.0.1:9090/api/v1/targets")[1])["data"]["activeTargets"]
+              ),
+              timeout=45,
+          )
+          wait_for(
+              "Prometheus query ai_council_stage_executions_total",
+              lambda: bool(
+                  json.loads(
+                      get("http://127.0.0.1:9090/api/v1/query?query=ai_council_stage_executions_total")[1]
+                  )["data"]["result"]
+              ),
+              timeout=45,
+          )
+
+          wait_for(
+              "Grafana datasource prometheus",
+              lambda: any(
+                  ds.get("uid") == "prometheus"
+                  for ds in json.loads(get("http://127.0.0.1:3000/api/datasources")[1])
+              ),
+              timeout=60,
+          )
+          wait_for(
+              "Grafana dashboard ai-council-platform",
+              lambda: any(
+                  d.get("uid") == "ai-council-platform"
+                  for d in json.loads(get("http://127.0.0.1:3000/api/search")[1])
+              ),
+              timeout=60,
+          )
+          PY
+
+      - name: Tear down Docker Compose stack
+        if: always()
+        run: |
+          if [ "${{ job.status }}" = "failure" ]; then
+            docker compose logs --tail=50 || true
+          fi
+          docker compose down -v
 
       - name: Validate Kubernetes Kustomize overlays
         run: |

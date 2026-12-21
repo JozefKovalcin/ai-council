@@ -1,6 +1,7 @@
 # AI Council
 
 [![CI](https://github.com/JozefKovalcin/ai-council/actions/workflows/ci.yml/badge.svg)](https://github.com/JozefKovalcin/ai-council/actions/workflows/ci.yml)
+[![Platform & Evals](https://github.com/JozefKovalcin/ai-council/actions/workflows/evals.yml/badge.svg)](https://github.com/JozefKovalcin/ai-council/actions/workflows/evals.yml)
 ![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-3776AB?logo=python&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-127.0.0.1-009688?logo=fastapi&logoColor=white)
 ![React 19](https://img.shields.io/badge/React_19-TypeScript-61DAFB?logo=react&logoColor=0B132B)
@@ -25,6 +26,7 @@
 - **Versioned Requirements & SHA-256 File Evidence:** Extract or author structured requirements (`R001`, `R002`, ...) with immutable revisions, stale-stage detection, and project-local file evidence backed by full-file SHA-256 drift checks.
 - **Local and cloud routing:** Runs locally against loopback Ollama by default. Hybrid use requires `--allow-cloud` in the CLI or approval of each exact payload in the browser. Both paths use the two-attempt SQLite ledger and run Codex in a read-only sandbox with tool features disabled.
 - **Loopback Web Workspace with Live SSE & Safe Cancellation:** Built with FastAPI, React 19, TypeScript, and Tailwind CSS v4. Shares the CLI's cross-process GPU workload lock, streams provisional stage output over Server-Sent Events, and serializes cancellation at checkpoint boundaries.
+- **Production AI Platform Layer:** Ships a multi-stage `Dockerfile` and 1-command `docker-compose.yml` (`mock-ollama` + `ai-council` + Prometheus + Grafana), AI-specific `/metrics` (TTFT, tokens/s, 6-stage pipeline latency, guardrail failure rates, local/cloud routing ratio, estimated USD cost, budget utilization, HTTP RED) with optional OpenTelemetry tracing, an automated PR LLM evals regression gate (`.github/workflows/evals.yml`), hardened Kubernetes Kustomize overlays, and an OpenTofu IaC module.
 
 ---
 
@@ -68,6 +70,38 @@ Open **`http://127.0.0.1:8765/`** in your browser:
 - Open a completed session and use **Export session** to download Markdown, plain text, or JSON. The report includes the saved stages, requirements revisions, findings, coverage, evidence references, and recorded usage. **Copy prompt** copies the final prompt by itself.
 
 For a hybrid run, sign in to the installed Codex CLI with ChatGPT and choose **Hybrid with Codex**. The browser pauses at each Codex stage and displays the exact JSON for that request. Select **Approve and send to Codex** only for the payload you want to send. The first request contains the task and proposal instructions. The synthesis request can also contain generated proposals, findings, and rebuttals. Approvals expire after two minutes. Cancelling leaves completed stages available. A request already sent to Codex can finish before the session stops.
+
+---
+
+## Production Platform Stack (Docker, Observability, Evals, K8s, OpenTofu)
+
+Launch the full GPU-free observability stack in one command (`mock-ollama` + `ai-council` + Prometheus + Grafana):
+
+```bash
+docker compose up -d --build
+```
+
+- **AI Council UI:** `http://127.0.0.1:8765` (health probes: `/healthz`, `/readyz`; metrics: `/metrics`)
+- **Prometheus:** `http://127.0.0.1:9090` (scrapes `ai-council:8765/metrics` + SLO alert rules)
+- **Grafana:** `http://127.0.0.1:3000` (anonymous viewer lands on the provisioned **AI Council — AI Platform Observability** dashboard)
+- Select **`mock-guardrail-fail:demo`** in **New session** to watch the verbatim citation guardrail reject a paraphrased quote and increment `ai_council_guardrail_failures_total{guardrail="citation_verbatim"}`.
+
+To connect the containerized app to a real local **Ollama** daemon instead of `mock-ollama`:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.ollama.yml up -d --build
+```
+
+Run the automated LLM guardrail and pipeline regression gate offline:
+
+```bash
+python evals/run_evals.py --json-out eval-report.json --markdown-out eval-summary.md
+```
+
+- Platform architecture & metrics reference: [docs/PLATFORM.md](docs/PLATFORM.md)
+- LLM evals dataset & CI gate: [evals/README.md](evals/README.md)
+- Kubernetes Kustomize overlays & scaling design: [deploy/k8s/README.md](deploy/k8s/README.md)
+- OpenTofu namespace/quota/observability module: [infra/opentofu/README.md](infra/opentofu/README.md)
 
 ---
 
@@ -149,7 +183,11 @@ python -m unittest discover -s tests -v
 # 2. FastAPI & SSE cancellation suite
 .\.venv\Scripts\python.exe -m unittest discover -s tests/web -v
 
-# 3. Frontend TypeScript check, Vite build & Chrome Playwright E2E suite
+# 3. Platform observability, mock Ollama, evals & manifest tests
+.\.venv\Scripts\python.exe -m unittest discover -s tests/platform -v
+python evals/run_evals.py
+
+# 4. Frontend TypeScript check, Vite build & Chrome Playwright E2E suite
 npm --prefix web run build
 $env:NO_PROXY = "127.0.0.1,localhost"
 $env:PATH = (Resolve-Path .venv/Scripts).Path + [IO.Path]::PathSeparator + $env:PATH
