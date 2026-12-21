@@ -1,0 +1,35 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: ai-council-prod
+resources:
+  - ../../base
+labels:
+  - pairs:
+      environment: production
+    includeSelectors: false
+configMapGenerator:
+  - name: ai-council-config
+    behavior: merge
+    literals:
+      - AI_COUNCIL_OLLAMA_URL=http://ollama.ai-inference.svc.cluster.local:11434
+patches:
+  - target:
+      kind: Namespace
+      name: ai-council
+    patch: |-
+      - op: replace
+        path: /metadata/name
+        value: ai-council-prod
+  - target:
+      kind: Deployment
+      name: ai-council
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/resources
+        value:
+          requests:
+            cpu: 250m
+            memory: 384Mi
+          limits:
+            cpu: 1000m
+            memory: 1Gi
