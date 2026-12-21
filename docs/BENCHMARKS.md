@@ -151,3 +151,47 @@ The accompanying `hardware-samples.json` records 204 samples from 13:23:13.352 t
 The sampler captured dedicated adapter bytes, busiest sampled Ollama engine percentage, and system RAM. Its JSON does not identify whether each RAM sample came from Available Bytes or the operating system fallback. Shared GPU memory, per-process VRAM, CPU utilization, and driver and backend versions are absent from this capture. Placement is an Ollama observation. The December 5 driver and backend inventory is documented separately in [Hardware compatibility](HARDWARE_COMPATIBILITY.md).
 
 T07 remains open for near-capacity quality trials, the remaining fixture and locale combinations, independent cold/warm repetitions, and blinded review. The Codex and hybrid comparison requires explicit cloud authorization.
+
+### Bilingual cold-run matrix at 8192
+
+Twenty reports in `.council-local/t07-matrix-*-8192.json` cover 120 model, fixture and locale combinations. The December 21 continuation added 60 attempts starting at Gemma block 3. It completed both remaining Gemma blocks and all four blocks each for GPT-OSS and Qwen 3.8. Across the two batches, 115 generations succeeded and 49 passed strict deterministic scoring. There were zero Codex requests.
+
+| Model | Quantization | Generations completed / attempted | Strict passes / attempted | Placement on successful trials |
+| --- | --- | ---: | ---: | --- |
+| `gemma4:12b` | Q4_K_M | 24 / 24 | 0 / 24 | GPU |
+| `gpt-oss:20b` | MXFP4 | 24 / 24 | 14 / 24 | GPU |
+| `mimo-v2.6:9b` | Q4_K_M | 21 / 24 | 6 / 24 | GPU |
+| `qwen3.5:9b` | Q4_K_M | 24 / 24 | 9 / 24 | GPU |
+| `qwen3.8:27b` | Q4_K_M | 22 / 24 | 20 / 24 | GPU + CPU |
+
+All successful trials reported context 8192. The reports agree on the Ollama 0.40.21 engine version, on the prompt hash across models for each of the 24 fixture-language combinations, and on each model's digest across its blocks. Gemma produced no response that passed the fixture's JSON validity check. Qwen 3.8 exceeded the 100-second timeout on both master-prompt languages. Three MiMo generations failed in the earlier batch. Those five attempts remain in the denominator.
+
+To reproduce Gemma block 3, run the following command against idle local Ollama and save its JSON output to a fresh file.
+
+```powershell
+python -m ai_council quality-benchmark --model gemma4:12b --context 8192 --locale sk --locale en --fixture contradictions --fixture critical-review --fixture hallucination-detection --timeout 100
+```
+
+Each block groups three consecutive cases in the versioned suite and runs each in Slovak and English. The remaining block groups are `master-prompt`, `requirement-extraction`, `missing-requirements` for block 1, `architecture`, `technical-errors`, `logical-reasoning` for block 2, and `structured-json`, `long-context`, `language-quality` for block 4. The local summary and provenance checks are `python .council-local/summarize-t07-matrix.py` and `python .council-local/check-t07-provenance.py`.
+
+This matrix uses one cold run per combination and no added distractor rows. The reports lack matched hardware peaks. It establishes format-sensitive quality at 8192 on this fixture set. Warm repetitions, near-capacity inputs, blinded evaluation and the Codex/hybrid comparison are pending. The matrix alone cannot establish a memory-safe fallback policy.
+
+### Gemma cold and warm repeats with long Slovak inputs
+
+On December 21, Ollama 0.40.21 ran two sequential cold/warm pairs per context using `gemma4:12b` Q4_K_M and the `long-context` fixture. All eight generations completed at the requested context. All eight failed JSON validation and strict scoring. Each pair used the same prompt hash as its repeat and all reports recorded the same model digest. The runner logged zero truncation on each generation. There were zero Codex requests.
+
+| Context | Archive rows | Prompt bytes / adapter limit | Input tokens / context share | Cached input tokens (warm) | Wall s (cold) | Wall s (warm) | Ollama GPU residency bytes |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8192 | 70 | 5479 / 5492 | 2336 / 28.5% | 2335 | 11.15–15.48 | 0.631–0.637 | 1454553168 |
+| 16384 | 188 | 13621 / 13684 | 5876 / 35.9% | 5875 | 11.53–11.65 | 0.615–0.632 | 1471330384 |
+
+These are the largest archive-row counts the current adapter accepts for this fixture and locale. The next row raises the prompts to 5548 and 13690 bytes respectively. To measure near-capacity quality, the benchmark needs a tokenizer-aware input allowance that preserves output headroom and checks for truncation. The warm timings include reuse of virtually the entire prompt and apply to identical-prompt replay. Ollama reports residency after generation. Peak dedicated VRAM, system RAM and GPU utilization were unmeasured, so the results do not establish memory headroom for a fallback policy.
+
+Raw reports are in `.council-local/t12-gemma-capacity-20261221-130125`. To reproduce, run each command twice against idle local Ollama and save each report to a fresh file. Each command unloads its model after the pair.
+
+```powershell
+python -m ai_council quality-benchmark --model gemma4:12b --context 8192 --locale sk --fixture long-context --distractor-rows 70 --warm --timeout 100
+python -m ai_council quality-benchmark --model gemma4:12b --context 16384 --locale sk --fixture long-context --distractor-rows 188 --warm --timeout 100
+```
+
+The near-capacity pilot is pending. The planned calibration uses bounded, one-token Ollama generation probes on the exact rendered synthetic prompt and records `prompt_eval_count`. After calibration it unloads the model, runs the same prompt with output headroom, and uses matching timestamped hardware samples for cold and warm trials. The benchmark path is separate from application dispatch. The v0.40.21 source documents [request handling](https://github.com/ollama/ollama/blob/v0.40.21/server/routes.go#L707-L733) and [runner context enforcement](https://github.com/ollama/ollama/blob/v0.40.21/llm/llama_server.go#L289-L347).
