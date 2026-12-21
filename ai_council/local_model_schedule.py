@@ -101,7 +101,7 @@ def local_model_session(client, *, controller=None, defer_residency=False):
         yield client
         return
     if controller is None:
-        controller = Ollama(client.model, timeout=5)
+        controller = type(client)(client.model, timeout=5)
     if controller.model != client.model or not client.model:
         raise ValueError("The Ollama generation and control models must match.")
     managed = _ManagedModel(client, controller, defer_residency=defer_residency)

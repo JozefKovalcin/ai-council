@@ -252,6 +252,8 @@ class MockOllamaState:
             "size_vram": meta["size"],
             "digest": meta["digest"],
             "details": meta["details"],
+            "context_length": 8192,
+            "expires_at": "2099-01-01T00:00:00Z",
         }
         with self.lock:
             self.loaded = [entry]

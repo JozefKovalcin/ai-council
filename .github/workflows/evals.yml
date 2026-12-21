@@ -118,13 +118,17 @@ jobs:
           )
           assert st == 202, f"Session 1 start failed: {st} {created}"
           sid1 = created["id"]
-          s1 = wait_for(
-              f"session {sid1} complete",
-              lambda: (
-                  data if (data := json.loads(get(f"{origin}/api/sessions/{sid1}")[1]))["status"] == "complete"
-                  else None
-              ),
-          )
+          def poll_session_terminal(sid, timeout=60):
+              deadline = time.time() + timeout
+              while time.time() < deadline:
+                  data = json.loads(get(f"{origin}/api/sessions/{sid}")[1])
+                  if data["status"] in ("complete", "failed", "cancelled", "interrupted"):
+                      return data
+                  time.sleep(1)
+              raise RuntimeError(f"Timed out waiting for session {sid}: last={data}")
+
+          s1 = poll_session_terminal(sid1)
+          assert s1["status"] == "complete", f"Session 1 failed: {s1}"
           assert len(s1["steps"]) == 6, f"Expected 6 stages, got {len(s1['steps'])}"
           assert s1["final_verification"]["status"] == "covered", s1["final_verification"]
           print("OK: gemma4:12b completed 6 stages with covered verification")
@@ -142,10 +146,8 @@ jobs:
           )
           assert st == 202, f"Session 2 start failed: {st} {created}"
           sid2 = created["id"]
-          wait_for(
-              f"session {sid2} failed by guardrail",
-              lambda: json.loads(get(f"{origin}/api/sessions/{sid2}")[1])["status"] == "failed",
-          )
+          s2 = poll_session_terminal(sid2)
+          assert s2["status"] == "failed", f"Expected session 2 failed, got: {s2}"
           print("OK: mock-guardrail-fail:demo rejected by citation guardrail")
 
           st, metrics = get("http://127.0.0.1:8765/metrics")
