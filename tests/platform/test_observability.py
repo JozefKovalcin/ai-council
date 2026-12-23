@@ -214,7 +214,7 @@ class MetricsUnitTests(unittest.TestCase):
 
 @unittest.skipUnless(_has_fastapi(), "FastAPI web dependencies not installed")
 class PlatformASGIWrapperTests(unittest.TestCase):
-    def _call_asgi(self, app, method: str, path: str, headers=()):
+    def _call_asgi(self, app, method: str, path: str, headers=(), body: bytes = b""):
         messages = []
 
         async def run():
@@ -229,9 +229,14 @@ class PlatformASGIWrapperTests(unittest.TestCase):
                 "query_string": b"",
                 "headers": list(headers),
             }
+            sent = False
 
             async def receive():
-                return {"type": "http.request", "body": b"", "more_body": False}
+                nonlocal sent
+                if sent:
+                    return {"type": "http.request", "body": b"", "more_body": False}
+                sent = True
+                return {"type": "http.request", "body": body, "more_body": False}
 
             async def send(msg):
                 messages.append(msg)
@@ -240,8 +245,16 @@ class PlatformASGIWrapperTests(unittest.TestCase):
 
         asyncio.run(run())
         start = next(m for m in messages if m["type"] == "http.response.start")
-        body = b"".join(m.get("body", b"") for m in messages if m["type"] == "http.response.body")
-        return start["status"], dict(start.get("headers", ())), body
+        response_body = b"".join(m.get("body", b"") for m in messages if m["type"] == "http.response.body")
+        return start["status"], dict(start.get("headers", ())), response_body
+
+    def _post_json_asgi(self, app, path: str, payload: dict, origin: str = "http://127.0.0.1:8765"):
+        headers = [
+            (b"host", b"127.0.0.1:8765"),
+            (b"origin", origin.encode("ascii")),
+            (b"content-type", b"application/json"),
+        ]
+        return self._call_asgi(app, "POST", path, headers=headers, body=json.dumps(payload).encode("utf-8"))
 
     def test_healthz_readyz_and_metrics_endpoints(self):
         import threading
@@ -273,6 +286,109 @@ class PlatformASGIWrapperTests(unittest.TestCase):
                 self.assertEqual(status, 200)
                 self.assertIn(b"text/plain", headers[b"content-type"])
                 self.assertIn(b"ai_council_local_routing_ratio", body)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_evals_workflow_sequence_and_metrics(self):
+        import threading
+        import time
+        from observability.app import create_platform_app
+        from observability.mock_ollama import create_server
+
+        server = create_server("127.0.0.1", 0, ttft_ms=0, chunk_delay_ms=0)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def poll_session(app, sid: str, timeout: float = 30.0) -> dict:
+            deadline = time.time() + timeout
+            data = {}
+            while time.time() < deadline:
+                status, _, raw = self._call_asgi(
+                    app, "GET", f"/api/sessions/{sid}", headers=[(b"host", b"127.0.0.1:8765")]
+                )
+                self.assertEqual(status, 200)
+                data = json.loads(raw)
+                if data["status"] in ("complete", "failed", "cancelled", "interrupted"):
+                    return data
+                time.sleep(0.05)
+            self.fail(f"Timed out waiting for session {sid}: last={data}")
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                app = create_platform_app(
+                    database=Path(tmp) / "council.sqlite3",
+                    web_build=Path(tmp) / "missing-dist",
+                    ollama_url=f"http://127.0.0.1:{port}",
+                )
+                st, _, raw = self._post_json_asgi(
+                    app,
+                    "/api/sessions",
+                    {
+                        "task": "Design a deterministic CSV validator that preserves source files read-only.",
+                        "model": "gemma4:12b",
+                        "context": 8192,
+                        "mode": "local",
+                        "template": "master_prompt",
+                    },
+                )
+                self.assertEqual(st, 202, raw)
+                s1 = poll_session(app, json.loads(raw)["id"])
+                self.assertEqual(s1["status"], "complete", s1.get("error"))
+                self.assertEqual(len(s1["steps"]), 6)
+                self.assertEqual(s1["final_verification"]["status"], "covered")
+
+                st, _, raw = self._post_json_asgi(
+                    app,
+                    "/api/sessions/preset",
+                    {
+                        "task": "Design a deterministic CSV validator that preserves source files read-only.",
+                        "preset": "local_only",
+                    },
+                )
+                self.assertEqual(st, 202, raw)
+                preset = poll_session(app, json.loads(raw)["id"])
+                self.assertEqual(preset["status"], "complete", preset.get("error"))
+                self.assertEqual(preset["preset"], "local_only")
+                self.assertEqual(len(preset["steps"]), 10)
+                self.assertIsNone(preset["cloud_budget"])
+                self.assertEqual(preset["local_budget"]["charged"], 8)
+                self.assertEqual(preset["converged_at_round"], 2)
+                self.assertEqual(preset["final_verification"]["status"], "covered")
+
+                st, _, raw = self._post_json_asgi(
+                    app,
+                    "/api/sessions",
+                    {
+                        "task": "Design a strict read-only CSV validator.",
+                        "model": "mock-guardrail-fail:demo",
+                        "context": 8192,
+                        "mode": "local",
+                        "template": "master_prompt",
+                    },
+                )
+                self.assertEqual(st, 202, raw)
+                s3 = poll_session(app, json.loads(raw)["id"])
+                self.assertEqual(s3["status"], "failed")
+
+                st, _, metrics_raw = self._call_asgi(
+                    app, "GET", "/metrics", headers=[(b"host", b"127.0.0.1:8765")]
+                )
+                self.assertEqual(st, 200)
+                metrics = metrics_raw.decode("utf-8")
+                for expected in (
+                    "ai_council_ttft_seconds_count",
+                    "ai_council_tokens_per_second_count",
+                    "ai_council_stage_duration_seconds_count",
+                    'stage="independent_proposals",provider="ollama",model="gemma4:12b"',
+                    'stage="independent_proposals",provider="ollama",model="gpt-oss:20b"',
+                    'route="/api/sessions/preset"',
+                    'guardrail="citation_verbatim"',
+                    "ai_council_local_routing_ratio",
+                    "ai_council_tokens_total",
+                ):
+                    self.assertIn(expected, metrics)
         finally:
             server.shutdown()
             server.server_close()
