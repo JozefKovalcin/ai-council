@@ -206,7 +206,7 @@ def build_mock_response(model_name: str, prompt: str, format_schema: dict[str, A
         )
 
     # 5. Synthesis stage
-    if "ollama_review" in inputs:
+    if "ollama_review" in inputs or "candidates" in inputs:
         req_lines = []
         for req in inputs.get("requirements") or []:
             if isinstance(req, dict) and req.get("verification_status") != "not_applicable":

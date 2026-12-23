@@ -1,7 +1,7 @@
 """Automated LLM Guardrails & Pipeline Regression Gate.
 
 Runs offline in CI against golden JSONL cases, the bundled quality-v1 suite,
-and full end-to-end 6-stage workflows backed by the deterministic mock Ollama
+and end-to-end workflows backed by the deterministic mock Ollama
 responder. Optionally accepts --ollama-url and --model to probe a real local
 Ollama model without affecting default CI runs.
 """
@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 from typing import Any
 
 # Ensure repo root is importable when invoked as `python evals/run_evals.py`.
@@ -24,11 +25,13 @@ if str(_REPO_ROOT) not in sys.path:
 from ai_council.benchmark_dataset import load_quality_suite, score_quality_output
 from ai_council.final_verification import parse_verification, verification_targets
 from ai_council.findings import parse_review
+from ai_council.local_runs import LocalRuns
 from ai_council.providers import Generation, ProviderError
 from ai_council.rebuttal import parse_rebuttal
-from ai_council.workflow import LATEST_WORKFLOW, PROBLEM_SOLVING_WORKFLOW, run_council
+from ai_council.sessions import open_history
+from ai_council.workflow import LOCAL_ONLY_PRESET_WORKFLOW, LATEST_WORKFLOW, PROBLEM_SOLVING_WORKFLOW, run_council
 from observability.metrics import classify_guardrail_error
-from observability.mock_ollama import build_mock_response
+from observability.mock_ollama import MOCK_MODELS, build_mock_response
 
 
 DEFAULT_DATASET = Path(__file__).resolve().parent / "golden_dataset.jsonl"
@@ -150,6 +153,66 @@ def _evaluate_quality_suite() -> list[dict[str, Any]]:
     return results
 
 
+def _evaluate_local_only() -> tuple[bool, str]:
+    task = "Design a deterministic CSV validator that preserves input files read-only."
+    calls = []
+
+    class PresetMock(_InProcessMockOllama):
+        def __init__(self, model="", *, timeout, context=8192, check_cancelled=None):
+            super().__init__(model)
+            self.check_cancelled = check_cancelled
+
+        def models(self):
+            return MOCK_MODELS
+
+        def generate(self, prompt, **kwargs):
+            self.check_cancelled()
+            calls.append((self.model, json.loads(prompt)["input"]))
+            return super().generate(prompt, **kwargs)
+
+    def reject_cloud(*_args, **_kwargs):
+        raise AssertionError("Local Only attempted to initialize a cloud provider.")
+
+    with TemporaryDirectory() as directory:
+        database = Path(directory) / "preset.sqlite3"
+        worker = LocalRuns(database, PresetMock, codex=reject_cloud)
+        try:
+            session_id = worker.start(task, None, None, workflow_version=LOCAL_ONLY_PRESET_WORKFLOW).result(timeout=10)
+            if not worker.slot.acquire(timeout=10):
+                raise TimeoutError("The mock Local Only workflow did not finish in time.")
+            worker.slot.release()
+            with open_history(database) as history:
+                session = history.get(session_id)
+        finally:
+            worker.shutdown()
+
+    usage = session["local_usage"]
+    stages = session["steps"]
+    coverage = (session.get("final_verification") or {}).get("status")
+    convergence = session.get("converged_at_round")
+    intake = {"task": task, "requirements": []}
+    blind = calls[:2] == [("gemma4:12b", intake), ("gpt-oss:20b", intake)]
+    cloud_free = session["cloud_usage"] is None and all(step["provider"] != "codex" for step in stages)
+    persisted_calls = [(step["stage"], step["local_attempt_id"]) for step in stages if step["provider"] == "ollama"]
+    attempts = [(attempt["stage"], attempt["id"]) for attempt in usage["attempts"] if attempt["outcome"] == "succeeded"]
+    skipped = [step["skip_reason"] for step in stages if step["provider"] == "system"]
+    passed = (
+        session["status"] == "complete"
+        and session["preset"] == "local_only"
+        and blind and cloud_free
+        and len(calls) == usage["recorded"] == usage["charged"] == 8
+        and persisted_calls == attempts
+        and len(stages) == 10 and skipped == ["no_assigned_findings", "no_accepted_findings"]
+        and convergence == 2 and coverage == "covered"
+        and session["final"].startswith("Standalone implementation prompt")
+    )
+    return passed, (
+        f"status={session['status']}, checkpoints={len(stages)}, local_calls={usage['charged']}, "
+        f"blind_proposals={blind}, cloud_free={cloud_free}, ledger_matches={persisted_calls == attempts}, "
+        f"skips={skipped}, converged_at_round={convergence}, coverage={coverage}"
+    )
+
+
 def _evaluate_pipeline_cases() -> list[dict[str, Any]]:
     results = []
     requirements = [
@@ -233,6 +296,16 @@ def _evaluate_pipeline_cases() -> list[dict[str, Any]]:
             "detail": f"blocked at stage={error.stage} guardrail={guardrail}",
         })
 
+    try:
+        passed, detail = _evaluate_local_only()
+    except Exception as error:
+        passed, detail = False, str(error)
+    results.append({
+        "id": "pipe-04-local-only-v5",
+        "category": "pipeline_e2e",
+        "passed": passed,
+        "detail": detail,
+    })
     return results
 
 

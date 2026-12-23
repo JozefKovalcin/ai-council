@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import subprocess
@@ -28,7 +29,7 @@ class FixtureOllama:
         pass
 
     def models(self):
-        return [{"name": "fixture"}]
+        return [{"name": "fixture"}, {"name": "gemma4:12b"}]
 
     def generate(self, _prompt, *, format_schema=None, on_text=None):
         if format_schema == VERIFICATION_SCHEMA:
@@ -64,7 +65,7 @@ class HybridApiTests(unittest.TestCase):
         self.client = self.enterContext(TestClient(self.app, base_url=ORIGIN))
         self.addCleanup(self.release_dispatch.set)
 
-    def make_codex(self, check_cancelled):
+    def make_codex(self, check_cancelled, **_settings):
         class FixtureCodex:
             def generate(provider, prompt):
                 check_cancelled()
@@ -112,6 +113,86 @@ class HybridApiTests(unittest.TestCase):
 
     def approve(self, location, preview, *, headers=HEADERS):
         return self.client.post(location + "/cloud-preview/" + preview["id"] + "/approve", headers=headers)
+
+    def test_quick_approves_only_synthesis_and_resumes_verification_without_codex(self):
+        generate = FixtureOllama.generate
+
+        def stop_verification(ollama, prompt, *, format_schema=None, on_text=None):
+            if format_schema == VERIFICATION_SCHEMA:
+                raise ProviderError("Simulated local verification interruption.")
+            return generate(ollama, prompt, format_schema=format_schema, on_text=on_text)
+
+        with patch.object(FixtureOllama, "generate", stop_verification):
+            response = self.client.post("/api/sessions/preset", headers=HEADERS,
+                                        json={"preset": "quick", "task": TASK})
+            self.assertEqual(response.status_code, 202, response.text)
+            location = response.headers["location"]
+            payload = self.preview(location)
+            self.assertEqual((payload["stage"], payload["attempt"], payload["limit"]), ("synthesis", 1, 1))
+            self.assertIn("Handle a local číslo.", payload["prompt"])
+            self.assertEqual(self.calls, [])
+            before = self.client.get(location).json()
+            self.assertEqual(before["preset"], "quick")
+            self.assertEqual(before["cloud_budget"]["attempted_stages"], [])
+            self.assertEqual(before["local_budget"]["limit"], 6)
+            self.assertEqual(self.approve(location, payload).status_code, 202)
+            failed = self.terminal(location)
+
+        self.assertEqual(failed["status"], "failed", failed)
+        self.assertEqual(self.calls, [(payload["prompt"].encode("utf-8"), ["synthesis"])])
+        self.assertNotEqual(self.approve(location, payload).status_code, 202)
+        revisions = {key: failed["execution"][key] for key in ("state_revision", "execution_revision")}
+        resumed = self.client.post(location + "/resume", headers=HEADERS, json=revisions)
+        self.assertEqual(resumed.status_code, 202, resumed.text)
+        completed = self.terminal(location)
+        self.assertEqual(completed["status"], "complete", completed)
+        self.assertEqual(completed["final"], FINAL)
+        self.assertEqual(completed["cloud_budget"]["attempted_stages"], ["synthesis"])
+        self.assertEqual(len(self.calls), 1)
+
+    def test_quick_cancellation_during_cleanup_keeps_cloud_dispatch_outcome(self):
+        for outcome, attempted in (("not_dispatched", []), ("ambiguous", ["synthesis"])):
+            with self.subTest(outcome=outcome):
+                cleaning = Event()
+                release_cleanup = Event()
+
+                @contextmanager
+                def pause_cleanup(client, **_settings):
+                    try:
+                        yield client
+                    finally:
+                        cleaning.set()
+                        self.assertTrue(release_cleanup.wait(5))
+
+                def codex(check_cancelled, **_settings):
+                    return FixtureCodexForPreflight(check_cancelled)
+
+                database = self.database.with_name(f"{outcome}.sqlite3")
+                app = create_app(database, ollama=FixtureOllama, codex=codex)
+                error = ProviderError("Simulated Codex failure.", outcome=outcome)
+                with (
+                    TestClient(app, base_url=ORIGIN) as client,
+                    patch.object(FixtureCodexForPreflight, "generate", side_effect=error),
+                    patch("ai_council.local_runs.local_model_session", pause_cleanup),
+                ):
+                    self.client = client
+                    response = client.post("/api/sessions/preset", headers=HEADERS,
+                                           json={"preset": "quick", "task": TASK})
+                    self.assertEqual(response.status_code, 202, response.text)
+                    location = response.headers["location"]
+                    try:
+                        self.assertEqual(self.approve(location, self.preview(location)).status_code, 202)
+                        self.assertTrue(cleaning.wait(2))
+                        active = client.get(location).json()
+                        self.assertEqual(active["cloud_budget"]["attempted_stages"], ["synthesis"])
+                        self.assertEqual(client.post(location + "/cancel", headers=HEADERS).status_code, 202)
+                    finally:
+                        release_cleanup.set()
+                    finished = self.terminal(location)
+
+                self.assertEqual(finished["status"], "cancelled")
+                self.assertEqual(finished["cloud_budget"]["attempted_stages"], attempted)
+                self.assertEqual(finished["resumable"], outcome == "not_dispatched")
 
     def test_explicit_approval_binds_both_exact_prompts_and_reserves_before_dispatch(self):
         location = self.start()

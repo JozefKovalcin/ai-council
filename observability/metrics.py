@@ -21,13 +21,16 @@ import sys
 from threading import Lock
 from typing import Any, Iterator
 
+from ai_council.preset_run import preset_stage_key, preset_steps
+from ai_council.workflow import workflow_preset
 
-_SESSION_ID_RE = re.compile(r"/api/sessions/[a-f0-9]{32}(?=/|$)")
-_NUMERIC_ID_RE = re.compile(r"/[0-9]+(?=/|$)")
 _ROUTE_PATTERNS = (
     (re.compile(r"^/api/sessions/[a-f0-9]{32}/cloud-preview/[a-f0-9]{32}/approve$"),
      "/api/sessions/:id/cloud-preview/:preview_id/approve"),
-    (re.compile(r"^/api/sessions/[a-f0-9]{32}/(pause|resume|cancel|events|export|cloud-preview|requirements|evidence|claims|verify)$"),
+    (re.compile(r"^/api/sessions/[a-f0-9]{32}/("
+                r"pause|resume|cancel|events|export|cloud-preview|rerun-preview|rerun-drafts|requirements(?:/revise|/approve)?"
+                r"|evidence(?:/references|/claims|/verification)?"
+                r")$"),
      r"/api/sessions/:id/\1"),
     (re.compile(r"^/api/sessions/[a-f0-9]{32}$"), "/api/sessions/:id"),
     (re.compile(r"^/assets/.+$"), "/assets/:asset"),
@@ -41,6 +44,7 @@ _HTTP_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0)
 _KNOWN_STAGES = (
     "ollama_proposal",
     "codex_proposal",
+    "independent_proposals",
     "cross_examination",
     "rebuttal",
     "revision",
@@ -93,17 +97,26 @@ def normalize_route(path: str) -> str:
         "/metrics",
         "/api/models",
         "/api/sessions",
+        "/api/sessions/prepare",
+        "/api/sessions/preset",
         "/api/agents",
         "/api/workflow-plans/preview",
+        "/api/model-manager",
+        "/api/model-manager/details",
+        "/api/model-manager/settings",
+        "/api/model-manager/smoke",
+        "/api/model-manager/prepare-change",
+        "/api/model-manager/confirm-change",
+        "/api/project-context/tree",
+        "/api/project-context/preview",
+        "/api/project-context/snapshots",
     ):
         return clean
     for pattern, replacement in _ROUTE_PATTERNS:
         if pattern.match(clean):
             return pattern.sub(replacement, clean)
     if clean.startswith("/api/"):
-        normalized = _SESSION_ID_RE.sub("/api/sessions/:id", clean)
-        normalized = _NUMERIC_ID_RE.sub("/:num", normalized)
-        return normalized[:80]
+        return "/api/other"
     return "/other"
 
 
@@ -139,18 +152,18 @@ def classify_guardrail_error(message: str) -> str:
         return "context_budget"
     if "generation limit" in lower or "oversized text" in lower:
         return "generation_limit"
-    if "timed out" in lower or "deadline" in lower or "timeout" in lower:
+    if "timed out" in lower or "deadline" in lower or "timeout" in lower or "time limit expired" in lower:
         return "provider_timeout"
     return "other"
 
 
+def _stage_label(key: str) -> str:
+    node = key.split(":", 1)[0]
+    return node if node in _KNOWN_STAGES else "unknown"
+
+
 def _extract_stage_from_error(message: str) -> str:
-    prefix = (message or "").split(":", 1)[0].strip()
-    if prefix in _KNOWN_STAGES:
-        return prefix
-    if prefix.startswith(tuple(f"{stage}:" for stage in _KNOWN_STAGES)):
-        return prefix.split(":", 1)[0]
-    return "unknown"
+    return _stage_label((message or "").partition(": ")[0])
 
 
 def _escape_label(value: Any) -> str:
@@ -386,7 +399,9 @@ class PlatformMetrics:
 
     def record_guardrail_failure(self, *, model: str, stage: str, error_message: str) -> None:
         safe_model = model or "unknown"
-        safe_stage = stage if stage in _KNOWN_STAGES else _extract_stage_from_error(error_message)
+        safe_stage = _stage_label(stage)
+        if safe_stage == "unknown":
+            safe_stage = _extract_stage_from_error(error_message)
         guardrail = classify_guardrail_error(error_message)
         labels = (("model", safe_model), ("stage", safe_stage), ("guardrail", guardrail))
         with self._lock:
@@ -500,6 +515,12 @@ class PlatformMetrics:
             out,
         )
         _render_counter(
+            "ai_council_review_citation_rejections_total",
+            "Review claims excluded from saved findings because their citations did not match.",
+            persisted.review_citation_rejections,
+            out,
+        )
+        _render_counter(
             "ai_council_routing_calls_total",
             "Model calls routed to local Ollama versus cloud Codex.",
             routing_calls,
@@ -592,6 +613,7 @@ class _EmptySnapshot:
     stage_executions: dict[tuple[tuple[str, str], ...], float] = field(default_factory=dict)
     guardrail_failures: dict[tuple[tuple[str, str], ...], float] = field(default_factory=dict)
     stage_retries: dict[tuple[tuple[str, str], ...], float] = field(default_factory=dict)
+    review_citation_rejections: dict[tuple[tuple[str, str], ...], float] = field(default_factory=dict)
     routing_calls: dict[tuple[tuple[str, str], ...], float] = field(default_factory=dict)
     tokens_total: dict[tuple[tuple[str, str], ...], float] = field(default_factory=dict)
     cost_usd: dict[tuple[tuple[str, str], ...], float] = field(default_factory=dict)
@@ -624,8 +646,14 @@ def collect_sqlite_metrics(database: Path) -> _EmptySnapshot:
             conn.row_factory = sqlite3.Row
             session_models: dict[str, tuple[str, str]] = {}
             if _table_exists(conn, "sessions"):
+                columns = {row["name"] for row in conn.execute("PRAGMA table_info(sessions)")}
+                version = "workflow_version" if "workflow_version" in columns else "NULL AS workflow_version"
+                preset_models = {
+                    preset: {preset_stage_key(stage): stage.model for stage in preset_steps(preset=preset)}
+                    for preset in ("local_only", "quick")
+                }
                 for row in conn.execute(
-                    "SELECT id, mode, status, local_model, codex_model, error FROM sessions"
+                    f"SELECT id, mode, status, local_model, codex_model, error, {version} FROM sessions"
                 ):
                     sid = row["id"]
                     mode = row["mode"] or "local"
@@ -637,8 +665,15 @@ def collect_sqlite_metrics(database: Path) -> _EmptySnapshot:
                     snapshot.sessions[key] = snapshot.sessions.get(key, 0.0) + 1.0
                     error_text = row["error"]
                     if status == "failed" and isinstance(error_text, str) and error_text.strip():
-                        stage = _extract_stage_from_error(error_text)
-                        model_name = codex_model if stage == "codex_proposal" else local_model
+                        stage_key = error_text.partition(": ")[0]
+                        stage = _stage_label(stage_key)
+                        preset = workflow_preset(row["workflow_version"])
+                        if preset is not None:
+                            model_name = preset_models[preset].get(stage_key, "unknown")
+                        else:
+                            model_name = codex_model if mode == "hybrid" and stage in (
+                                "codex_proposal", "synthesis",
+                            ) else local_model
                         guardrail = classify_guardrail_error(error_text)
                         gkey = (("model", model_name), ("stage", stage), ("guardrail", guardrail))
                         snapshot.guardrail_failures[gkey] = snapshot.guardrail_failures.get(gkey, 0.0) + 1.0
@@ -651,7 +686,7 @@ def collect_sqlite_metrics(database: Path) -> _EmptySnapshot:
                         continue
                     if not isinstance(data, dict):
                         continue
-                    stage = str(row["stage"] or data.get("stage") or "unknown").split(":", 1)[0]
+                    stage = _stage_label(str(row["stage"] or data.get("stage") or "unknown"))
                     provider = str(data.get("provider") or "unknown")
                     local_model, codex_model = session_models.get(row["session_id"], ("unknown", "unknown"))
                     model = str(data.get("model") or (codex_model if provider == "codex" else local_model) or "unknown")
@@ -702,6 +737,12 @@ def collect_sqlite_metrics(database: Path) -> _EmptySnapshot:
                                     ("severity", str(item.get("severity") or "unknown")),
                                 )
                                 snapshot.findings[fkey] = snapshot.findings.get(fkey, 0.0) + 1.0
+                    rejected = data.get("rejected_findings")
+                    if stage == "cross_examination" and isinstance(rejected, list) and rejected:
+                        key = (("stage", stage), ("provider", provider), ("model", model))
+                        snapshot.review_citation_rejections[key] = (
+                            snapshot.review_citation_rejections.get(key, 0.0) + len(rejected)
+                        )
 
                     verification = data.get("final_verification")
                     if isinstance(verification, dict) and isinstance(verification.get("assessments"), list):
@@ -715,8 +756,8 @@ def collect_sqlite_metrics(database: Path) -> _EmptySnapshot:
                 for row in conn.execute(
                     "SELECT stage, COUNT(*) AS retries FROM local_attempts WHERE ordinal > 1 GROUP BY stage"
                 ):
-                    stage = str(row["stage"] or "unknown").split(":", 1)[0]
-                    snapshot.stage_retries[(("stage", stage),)] = float(row["retries"])
+                    stage = (("stage", _stage_label(str(row["stage"] or "unknown"))),)
+                    snapshot.stage_retries[stage] = snapshot.stage_retries.get(stage, 0.0) + row["retries"]
 
             # Budget utilization peak ratios
             cloud_ratio = 0.0

@@ -1,35 +1,108 @@
-"""Execute and replay the version-5 Local Only workflow."""
+"""Execute and replay supported built-in preset workflows."""
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timezone
+from hashlib import sha256
+import json
 from time import monotonic
 
 from .final_verification import VERIFICATION_SCHEMA, parse_verification, verification_targets
 from .findings import REVIEW_SCHEMA, parse_review
+from .model_management import _local_tag
 from .providers import ProviderError
 from .rebuttal import REBUTTAL_SCHEMA, parse_rebuttal
 from .sessions import LocalBudgetExhausted
-from .workflow import LOCAL_ONLY_PRESET_WORKFLOW, _intake, _stage_prompt, local_generation_stages, validate_task
+from .workflow import _intake, _stage_prompt, cloud_prompt, validate_task
 from .workflow_plan import resolve_workflow_plan
 
 
-def preset_plan():
-    # Keep this recipe stable for stored version-5 sessions.
-    return resolve_workflow_plan("local_only")
+def preset_plan(context=8192, *, replacement=None, preset="local_only"):
+    if preset == "quick":
+        if type(context) is not int or context != 8192 or replacement is not None:
+            raise ValueError("Quick requires its reviewed 8,192 token context and agent routing.")
+        return resolve_workflow_plan(preset)
+    if preset != "local_only":
+        raise ValueError("This workflow preset is preview only.")
+    if type(context) is not int or context not in (8192, 16384):
+        raise ValueError("Select an 8,192 or 16,384 token context for Local Only.")
+    plan = resolve_workflow_plan("local_only")
+    if replacement is not None:
+        plan = _replace_preset_agent(plan, replacement)
+    # Keep the original recipe and fingerprints stable for saved default runs.
+    if context == 8192:
+        return plan
+    return replace(plan, stages=tuple(replace(stage, context_budget=context) for stage in plan.stages))
 
 
-def preset_steps():
-    return preset_plan().stages
+def _replace_preset_agent(plan, replacement):
+    if not isinstance(replacement, dict) or set(replacement) != {"stage", "model"}:
+        raise ValueError("Provide a Local Only stage and replacement model.")
+    model = replacement["model"]
+    if not _local_tag(model):
+        raise ValueError("Select an exact local Ollama model tag for the replacement.")
+    target = next(
+        ((index, stage) for index, stage in enumerate(plan.stages) if preset_stage_key(stage) == replacement["stage"]),
+        None,
+    )
+    if target is None:
+        raise ValueError("Select a saved Local Only stage for replacement.")
+    target_index, target_stage = target
+    if model == target_stage.model:
+        raise ValueError("Select a replacement model different from the stage's configured model.")
+    stages = tuple(
+        replace(stage, model=model) if index >= target_index and stage.agent_slot == target_stage.agent_slot else stage
+        for index, stage in enumerate(plan.stages)
+    )
+    return replace(plan, stages=stages)
 
 
-def preset_seconds_remaining(created_at):
+def preset_steps(context=8192, *, replacement=None, preset="local_only"):
+    return preset_plan(context, replacement=replacement, preset=preset).stages
+
+
+def preset_seconds_remaining(created_at, *, preset="local_only"):
     started = datetime.fromisoformat(created_at).replace(tzinfo=timezone.utc)
     elapsed = max(0, (datetime.now(timezone.utc) - started).total_seconds())
-    return preset_plan().limits.session_timeout - elapsed
+    return preset_plan(preset=preset).limits.session_timeout - elapsed
 
 
 def preset_stage_key(stage):
     return stage.node if stage.node in ("synthesis", "final_verification") else stage.id
+
+
+def preset_rerun_impact(stage_key: str) -> tuple[list[str], list[str]]:
+    """Return retained and invalidated checkpoint keys in plan order."""
+    plan = preset_steps()
+    if not any(preset_stage_key(stage) == stage_key for stage in plan):
+        raise ValueError("Select a saved Local Only stage.")
+    invalidated_ids = set()
+    retained = []
+    invalidated = []
+    for stage in plan:
+        key = preset_stage_key(stage)
+        if key == stage_key or not invalidated_ids.isdisjoint(stage.requires):
+            invalidated_ids.add(stage.id)
+            invalidated.append(key)
+        else:
+            retained.append(key)
+    return retained, invalidated
+
+
+def _input_fingerprints(stage, prompt, schema):
+    definition = json.dumps(
+        {"stage": asdict(stage), "output_schema": schema}, sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")
+    return {
+        "prompt_sha256": sha256(prompt.encode("utf-8")).hexdigest(),
+        "stage_definition_sha256": sha256(definition).hexdigest(),
+    }
+
+
+def _validate_stage_output(key, parser, *args, **kwargs):
+    try:
+        return parser(*args, **kwargs)
+    except ProviderError as error:
+        raise ProviderError(f"{key}: {error}", code="invalid_output", outcome="failed", stage=key) from None
 
 
 def _normalized(text):
@@ -51,26 +124,53 @@ def _drafts(steps, identifiers):
     return {key: steps[key]["text"] for key in proposals}
 
 
-def preset_report(steps, task, requirements):
-    return _run(task, requirements or (), steps, None)
+def preset_report(steps, task, requirements, *, context=8192, replacement=None, preset="local_only"):
+    plan = preset_plan(context, replacement=replacement, preset=preset)
+    return _run(plan, task, requirements or (), steps, None, replacement=replacement)
+
+
+def validate_preset_inheritance(task, inherited_steps, *, requirements=(), project_context=None, context=8192,
+                                replacement=None):
+    """Check all retained inputs before executing any of the invalidated stages."""
+    plan = preset_steps(context, replacement=replacement)
+    stage_by_key = {preset_stage_key(stage): stage for stage in plan}
+    if inherited_steps.keys() - stage_by_key.keys():
+        raise ValueError("The rerun retains an unknown Local Only stage.")
+    retained_ids = {stage_by_key[key].id for key in inherited_steps}
+    for key in inherited_steps:
+        if not retained_ids.issuperset(stage_by_key[key].requires):
+            raise ValueError("A retained checkpoint is missing a retained prerequisite.")
+    _run(preset_plan(context, replacement=replacement), task, requirements or (), (), None,
+         project_context=project_context, inherited_steps=inherited_steps, replacement=replacement)
 
 
 def run_local_preset(task, dispatch, *, checkpoint, requirements=(), completed_steps=(), project_context=None,
-                     check_cancelled=None, remaining_seconds=None):
-    """Run at most one local generation per stage through the caller's scheduler and ledger."""
+                     check_cancelled=None, remaining_seconds=None, inherited_steps=None, inherit_checkpoint=None,
+                     context=8192, replacement=None, preset="local_only"):
+    """Run at most one generation per stage through the caller's scheduler and ledger."""
     started = monotonic()
     validate_task(task)
-    preset_report(completed_steps, task, requirements)
+    plan = preset_plan(context, replacement=replacement, preset=preset)
+    _run(plan, task, requirements or (), completed_steps, None, replacement=replacement)
+    if inherited_steps:
+        if preset != "local_only":
+            raise ValueError("Only Local Only supports retained checkpoints.")
+        if inherit_checkpoint is None:
+            raise ValueError("Retained checkpoints require an inheritance callback.")
+        validate_preset_inheritance(task, inherited_steps, requirements=requirements, project_context=project_context,
+                                    context=context, replacement=replacement)
     if remaining_seconds is not None:
         remaining_seconds -= monotonic() - started
-    return _run(task, requirements or (), completed_steps, dispatch, checkpoint=checkpoint,
+    return _run(plan, task, requirements or (), completed_steps, dispatch, checkpoint=checkpoint,
                 project_context=project_context, check_cancelled=check_cancelled,
-                remaining_seconds=remaining_seconds)
+                remaining_seconds=remaining_seconds, inherited_steps=inherited_steps,
+                inherit_checkpoint=inherit_checkpoint, replacement=replacement)
 
 
-def _run(task, requirements, completed_steps, dispatch, *, checkpoint=None, project_context=None,
-         check_cancelled=None, remaining_seconds=None):
-    plan = preset_plan()
+def _run(plan, task, requirements, completed_steps, dispatch, *, checkpoint=None, project_context=None,
+         check_cancelled=None, remaining_seconds=None, inherited_steps=None, inherit_checkpoint=None,
+         replacement=None):
+    replacement_target = replacement["stage"] if replacement is not None else None
     session_timeout = plan.limits.session_timeout if remaining_seconds is None else min(
         plan.limits.session_timeout, remaining_seconds,
     )
@@ -84,17 +184,25 @@ def _run(task, requirements, completed_steps, dispatch, *, checkpoint=None, proj
     seen = set()
     converged = False
     report = {}
-    required = local_generation_stages(False, LOCAL_ONLY_PRESET_WORKFLOW, include_optional=False)
     if len(completed_steps) > len(plan.stages):
         raise ValueError("The stored preset has too many checkpoints.")
 
     for index, stage in enumerate(plan.stages):
-        saved = completed_steps[index] if index < len(completed_steps) else None
-        if index < len(completed_steps) and not isinstance(saved, dict):
-            raise ValueError("The stored preset checkpoint is invalid.")
-        if saved is None and dispatch is None:
-            break
         key = preset_stage_key(stage)
+        inherited = inherited_steps is not None and key in inherited_steps
+        completed = index < len(completed_steps)
+        source = inherited_steps[key] if inherited else None
+        saved = completed_steps[index] if completed else source
+        if (inherited and not isinstance(source, dict)) or (completed and not isinstance(saved, dict)):
+            raise ValueError("The stored preset checkpoint is invalid.")
+        if inherited and completed and any(
+            saved.get(field) != value for field, value in source.items() if field != "inherited_from_revision"
+        ):
+            raise ValueError("The completed checkpoint does not match the retained source.")
+        if saved is None and dispatch is None:
+            if inherited_steps is not None:
+                continue
+            break
         sources = {identifier: steps[identifier]["text"] for identifier in stage.requires}
         inputs = {**intake}
         schema = None
@@ -130,7 +238,7 @@ def _run(task, requirements, completed_steps, dispatch, *, checkpoint=None, proj
             if converged:
                 skip = '{"findings":[]}'
                 skip_reason = "no_new_findings"
-            elif key not in required:
+            elif stage.round > 1:
                 budget_fallback = '{"findings":[]}'
         elif node == "rebuttal":
             instructions = (
@@ -189,21 +297,32 @@ def _run(task, requirements, completed_steps, dispatch, *, checkpoint=None, proj
             schema = VERIFICATION_SCHEMA
 
         budget_skip = saved is not None and saved.get("skip_reason") == "local_budget"
+        if key == replacement_target:
+            if skip is not None or budget_skip:
+                raise ValueError("The replacement stage requires a provider call.")
+            budget_fallback = None
         if budget_skip:
             if budget_fallback is None:
                 raise ValueError("This preset stage cannot be skipped for local budget.")
             skip = budget_fallback
             skip_reason = "local_budget"
         metadata = {
-            "stage": key, "node": node, "provider": "ollama" if skip is None else "system",
+            "stage": key, "node": node, "provider": stage.provider if skip is None else "system",
             "agent_slot": stage.agent_slot, "round": stage.round, "model": stage.model if skip is None else None,
             "skip_reason": skip_reason,
         }
         if saved is not None:
             if not isinstance(saved, dict) or any(saved.get(field) != value for field, value in metadata.items()):
-                raise ValueError("The stored checkpoint does not match the Local Only plan.")
+                raise ValueError("The stored checkpoint does not match the preset plan.")
             if skip is not None and saved.get("text") != skip:
                 raise ValueError("The stored preset skip does not match its inputs.")
+            if inherited and skip is None:
+                prompt = _stage_prompt(instructions, inputs, bool(requirements), context_items)
+                fingerprints = _input_fingerprints(stage, prompt, schema)
+                if any(saved.get(field) is None for field in fingerprints):
+                    raise ValueError("The retained checkpoint has unknown input fingerprints.")
+                if any(saved[field] != digest for field, digest in fingerprints.items()):
+                    raise ValueError("The retained checkpoint does not match the Local Only inputs.")
             step = saved
         else:
             if check_cancelled is not None:
@@ -211,9 +330,11 @@ def _run(task, requirements, completed_steps, dispatch, *, checkpoint=None, proj
             started = monotonic()
             if skip is None:
                 prompt = _stage_prompt(instructions, inputs, bool(requirements), context_items)
+                if stage.provider == "codex":
+                    prompt = cloud_prompt(prompt)
                 timeout = min(started + stage.timeout, deadline) - monotonic()
                 if timeout <= 0:
-                    raise ProviderError("The Local Only session time limit expired.", code="timeout", stage=key)
+                    raise ProviderError("The preset session time limit expired.", code="timeout", stage=key)
                 try:
                     result, attempt_id = dispatch(stage, prompt, schema, timeout)
                 except LocalBudgetExhausted:
@@ -226,8 +347,10 @@ def _run(task, requirements, completed_steps, dispatch, *, checkpoint=None, proj
                     raise error.with_stage(key) from None
                 else:
                     step = {
-                        **asdict(result), **metadata, "local_attempt_id": attempt_id,
+                        **asdict(result), **metadata,
+                        **({"local_attempt_id": attempt_id} if stage.provider == "ollama" else {}),
                         "seconds": round(monotonic() - started, 3),
+                        **_input_fingerprints(stage, prompt, schema),
                     }
             else:
                 step = {**metadata, "text": skip, "usage": {}, "seconds": 0}
@@ -239,7 +362,10 @@ def _run(task, requirements, completed_steps, dispatch, *, checkpoint=None, proj
         if node == "cross_examination":
             new_findings = []
             rejections = []
-            for item in parse_review(text, inputs, sources=("task", *sources), citation_rejections=rejections):
+            reviewed = _validate_stage_output(
+                key, parse_review, text, inputs, sources=("task", *sources), citation_rejections=rejections,
+            )
+            for item in reviewed:
                 signature = _finding_key(item)
                 if signature not in seen:
                     seen.add(signature)
@@ -256,7 +382,9 @@ def _run(task, requirements, completed_steps, dispatch, *, checkpoint=None, proj
         elif node == "rebuttal":
             decisions = [] if budget_skip else [
                 {**item, "proposal_author": stage.agent_slot, "responded_by": stage.agent_slot}
-                for item in parse_rebuttal(text, assigned, task, proposal)
+                for item in _validate_stage_output(
+                    key, parse_rebuttal, text, assigned, task, proposal, downgrade_invalid_citations=True,
+                )
             ]
             answered_ids = {item["finding_id"] for item in decisions}
             decisions.extend({
@@ -270,7 +398,9 @@ def _run(task, requirements, completed_steps, dispatch, *, checkpoint=None, proj
             responses.extend(decisions)
             extra["rebuttals"] = decisions
         elif node == "final_verification":
-            extra["final_verification"] = parse_verification(text, targets, synthesis, downgrade_invalid_citations=True)
+            extra["final_verification"] = _validate_stage_output(
+                key, parse_verification, text, targets, synthesis, downgrade_invalid_citations=True,
+            )
             report.update(extra)
 
         if saved is None:
@@ -278,6 +408,10 @@ def _run(task, requirements, completed_steps, dispatch, *, checkpoint=None, proj
             checkpoint(step)
         elif any(step.get(field) != value for field, value in extra.items()):
             raise ValueError("The stored preset report does not match its stage output.")
+        elif inherited and not completed and inherit_checkpoint is not None:
+            if check_cancelled is not None:
+                check_cancelled()
+            inherit_checkpoint(step)
         steps[stage.id] = step
 
     if any(step["node"] == "cross_examination" for step in steps.values()):

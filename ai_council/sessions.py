@@ -1,8 +1,9 @@
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from hashlib import sha256
 import json
 from pathlib import Path
+import re
 import sqlite3
 from uuid import uuid4
 
@@ -15,16 +16,19 @@ from .project_context import ContextSelectionError, MAX_CONTEXT_BYTES
 from .rebuttal import rebuttal_report
 from .requirements import revise_entries
 from .workflow import (
-    CLOUD_STAGES, LEGACY_WORKFLOW, LOCAL_ONLY_PRESET_WORKFLOW, PROBLEM_SOLVING_WORKFLOW, REBUTTAL_WORKFLOW,
-    completed_stages, has_final_verification, local_generation_stages, minimum_local_calls_remaining,
-    pending_cloud_stages, proposal_prompt_bytes, stage_order, workflow_template,
+    LEGACY_WORKFLOW, LOCAL_ONLY_PRESET_WORKFLOW, PROBLEM_SOLVING_WORKFLOW, QUICK_PRESET_WORKFLOW, REBUTTAL_WORKFLOW,
+    cloud_stage_order, completed_stages, has_final_verification, local_generation_stages, minimum_local_calls_remaining,
+    pending_cloud_stages, proposal_prompt_bytes, stage_order, workflow_preset, workflow_template,
 )
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DATABASE = PROJECT_ROOT / ".council-local" / "council.sqlite3"
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 13
 _RECENT_LOCAL_ATTEMPTS = 50
+_RERUN_DRAFT_LIMIT = 10
+_FINGERPRINT = re.compile(r"[0-9a-f]{64}")
+_DEFAULT_PRESET_CONTEXT = 8192
 _V1_COLUMNS = {
     "sessions": ("id", "task", "mode", "local_model", "codex_model", "status", "error", "created_at"),
     "steps": ("session_id", "stage", "data"),
@@ -74,9 +78,25 @@ _V10_COLUMNS = {
     "execution_state": (*_V9_COLUMNS["execution_state"], "local_call_limit"),
     "local_attempts": ("id", "session_id", "stage", "ordinal", "owner", "outcome", "created_at", "finished_at"),
 }
+_V11_COLUMNS = {
+    **_V10_COLUMNS,
+    "rerun_drafts": (
+        "session_id", "id", "stage", "state_revision", "execution_revision", "requirements_revision",
+        "plan_data", "created_at",
+    ),
+}
+_V12_COLUMNS = {
+    **_V11_COLUMNS,
+    "execution_state": (*_V11_COLUMNS["execution_state"], "execution_revision", "rerun_draft_id", "rerun_started_at"),
+    "workflow_events": (*_V11_COLUMNS["workflow_events"], "execution_revision"),
+    "local_attempts": (*_V11_COLUMNS["local_attempts"], "execution_revision"),
+    "archived_executions": ("session_id", "execution_revision", "data"),
+    "archived_steps": ("session_id", "execution_revision", "stage", "position", "data"),
+}
 _SCHEMAS = {
     1: _V1_COLUMNS, 2: _V2_COLUMNS, 3: _V3_COLUMNS, 4: _V4_COLUMNS,
     5: _V5_COLUMNS, 6: _V6_COLUMNS, 7: _V7_COLUMNS, 8: _V8_COLUMNS, 9: _V9_COLUMNS, 10: _V10_COLUMNS,
+    11: _V11_COLUMNS, 12: _V12_COLUMNS, 13: _V12_COLUMNS,
 }
 
 
@@ -111,6 +131,29 @@ class SessionStateWriteError(sqlite3.OperationalError):
 
 class LocalBudgetExhausted(ValueError):
     """The execution has spent its pinned local call budget."""
+
+
+def validate_rerun_draft_source(session, *, expected_state_revision: int, expected_execution_revision: int):
+    if (
+        session is None or session["workflow_version"] != LOCAL_ONLY_PRESET_WORKFLOW
+        or session["mode"] != "local" or session["status"] != "complete"
+        or session["cloud_usage"] is not None
+    ):
+        raise ValueError("Only completed Local Only sessions can save rerun drafts.")
+    execution = session["execution"]
+    if execution["state_revision"] != expected_state_revision or execution["execution_revision"] != expected_execution_revision:
+        raise ValueError("The session state changed. Reload the session before saving a rerun draft.")
+    if session["requirements_revision"] != (session["registry"] or {}).get("revision"):
+        raise ValueError("The approved requirements changed. Save a draft from a run with current requirements.")
+    if session["local_usage"]["reserved"]:
+        raise ValueError("The source execution still has an active reservation.")
+
+
+def _required_preset_local_stages(replacement=None, *, version=LOCAL_ONLY_PRESET_WORKFLOW):
+    required = set(local_generation_stages(version == QUICK_PRESET_WORKFLOW, version, include_optional=False))
+    if replacement is not None:
+        required.add(replacement["stage"])
+    return required
 
 
 def _check_schema(connection, expected):
@@ -367,7 +410,102 @@ def open_store(path: Path = DATABASE, *, project_root: Path = PROJECT_ROOT):
                     connection.execute("""
                         CREATE UNIQUE INDEX local_attempts_pending ON local_attempts(session_id) WHERE outcome='reserved'
                     """)
+                    version = 10
+                if version == 10:
                     _check_schema(connection, _V10_COLUMNS)
+                    connection.execute(f"""
+                        CREATE TABLE rerun_drafts (
+                            session_id TEXT NOT NULL REFERENCES sessions(id),
+                            id INTEGER NOT NULL CHECK (id BETWEEN 2 AND {_RERUN_DRAFT_LIMIT + 1}),
+                            stage TEXT NOT NULL,
+                            state_revision INTEGER NOT NULL CHECK (state_revision >= 0),
+                            execution_revision INTEGER NOT NULL CHECK (execution_revision > 0),
+                            requirements_revision INTEGER CHECK (requirements_revision > 0),
+                            plan_data TEXT NOT NULL,
+                            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                            PRIMARY KEY (session_id, id),
+                            UNIQUE (session_id, stage)
+                        )
+                    """)
+                    version = 11
+                if version == 11:
+                    _check_schema(connection, _V11_COLUMNS)
+                    connection.execute("""
+                        ALTER TABLE execution_state ADD COLUMN execution_revision INTEGER NOT NULL DEFAULT 1
+                        CHECK (execution_revision > 0)
+                    """)
+                    connection.execute("ALTER TABLE execution_state ADD COLUMN rerun_draft_id INTEGER")
+                    connection.execute("ALTER TABLE execution_state ADD COLUMN rerun_started_at TEXT")
+                    connection.execute("""
+                        ALTER TABLE workflow_events ADD COLUMN execution_revision INTEGER NOT NULL DEFAULT 1
+                        CHECK (execution_revision > 0)
+                    """)
+                    connection.execute("ALTER TABLE local_attempts RENAME TO local_attempts_v11")
+                    connection.execute("""
+                        CREATE TABLE local_attempts (
+                            id INTEGER PRIMARY KEY,
+                            session_id TEXT NOT NULL REFERENCES execution_state(session_id),
+                            stage TEXT NOT NULL,
+                            ordinal INTEGER NOT NULL CHECK (ordinal > 0),
+                            owner TEXT NOT NULL,
+                            outcome TEXT NOT NULL CHECK (
+                                outcome IN ('reserved', 'not_dispatched', 'succeeded', 'failed', 'ambiguous')
+                            ),
+                            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                            finished_at TEXT,
+                            execution_revision INTEGER NOT NULL DEFAULT 1 CHECK (execution_revision > 0),
+                            UNIQUE (session_id, execution_revision, stage, ordinal)
+                        )
+                    """)
+                    connection.execute(f"""
+                        INSERT INTO local_attempts({', '.join(_V11_COLUMNS['local_attempts'])})
+                        SELECT {', '.join(_V11_COLUMNS['local_attempts'])} FROM local_attempts_v11
+                    """)
+                    connection.execute("DROP TABLE local_attempts_v11")
+                    connection.execute("""
+                        CREATE UNIQUE INDEX local_attempts_pending ON local_attempts(session_id) WHERE outcome='reserved'
+                    """)
+                    connection.execute("""
+                        CREATE TABLE archived_executions (
+                            session_id TEXT NOT NULL REFERENCES sessions(id),
+                            execution_revision INTEGER NOT NULL CHECK (execution_revision > 0),
+                            data TEXT NOT NULL,
+                            PRIMARY KEY (session_id, execution_revision)
+                        )
+                    """)
+                    connection.execute("""
+                        CREATE TABLE archived_steps (
+                            session_id TEXT NOT NULL,
+                            execution_revision INTEGER NOT NULL,
+                            stage TEXT NOT NULL,
+                            position INTEGER NOT NULL CHECK (position > 0),
+                            data TEXT NOT NULL,
+                            PRIMARY KEY (session_id, execution_revision, stage),
+                            UNIQUE (session_id, execution_revision, position),
+                            FOREIGN KEY (session_id, execution_revision)
+                                REFERENCES archived_executions(session_id, execution_revision)
+                        )
+                    """)
+                    version = 12
+                if version == 12:
+                    _check_schema(connection, _V12_COLUMNS)
+                    connection.execute("ALTER TABLE rerun_drafts RENAME TO rerun_drafts_v12")
+                    connection.execute("""
+                        CREATE TABLE rerun_drafts (
+                            session_id TEXT NOT NULL REFERENCES sessions(id),
+                            id INTEGER NOT NULL CHECK (id >= 2),
+                            stage TEXT NOT NULL,
+                            state_revision INTEGER NOT NULL CHECK (state_revision >= 0),
+                            execution_revision INTEGER NOT NULL CHECK (execution_revision > 0),
+                            requirements_revision INTEGER CHECK (requirements_revision > 0),
+                            plan_data TEXT NOT NULL,
+                            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                            PRIMARY KEY (session_id, id),
+                            UNIQUE (session_id, execution_revision, stage)
+                        )
+                    """)
+                    connection.execute("INSERT INTO rerun_drafts SELECT * FROM rerun_drafts_v12")
+                    connection.execute("DROP TABLE rerun_drafts_v12")
                     _check_integrity(connection)
                     connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
                 elif version != SCHEMA_VERSION:
@@ -404,6 +542,9 @@ class SessionCheckpoint:
     def __call__(self, step, *, settle_pause=True):
         self.store._checkpoint(self.session_id, step, self.owner, settle_pause=settle_pause)
 
+    def inherit(self, step, *, settle_pause=True):
+        self.store._checkpoint(self.session_id, step, self.owner, settle_pause=settle_pause, inherit=True)
+
     def reserve_cloud(self, stage):
         self.store.reserve_cloud(self.session_id, stage, owner=self.owner)
 
@@ -431,14 +572,27 @@ class SessionStore:
                 workflow_version: int = LEGACY_WORKFLOW, context: int | None = None, timeout: int | None = None,
                 context_snapshot_id: int | None = None, pin_local_budget=False):
         local_stages = local_generation_stages(hybrid, workflow_version)
+        cloud_stages = cloud_stage_order(hybrid, workflow_version)
+        preset = workflow_preset(workflow_version)
         # Budget every potential local stage plus one slot. Explicit resume can use any remaining slots.
         local_call_limit = len(local_stages) + 1 if pin_local_budget else None
-        if workflow_version == LOCAL_ONLY_PRESET_WORKFLOW:
+        if preset is not None:
             from .preset_run import preset_plan
 
-            if not pin_local_budget or codex_model is not None or codex_effort is not None:
+            if preset == "local_only" and (not pin_local_budget or codex_model is not None or codex_effort is not None):
                 raise ValueError("The Local Only preset requires a pinned local budget and no Codex settings.")
-            local_call_limit = preset_plan().limits.local_calls
+            context = _DEFAULT_PRESET_CONTEXT if context is None else context
+            plan = preset_plan(context=context, preset=preset)
+            if preset == "quick":
+                synthesis = next(stage for stage in plan.stages if stage.provider == "codex")
+                if (
+                    not pin_local_budget or local_model != plan.stages[0].model or codex_model != synthesis.model
+                    or codex_effort is not None or prepared_id is not None or context_snapshot_id is not None
+                    or (timeout is not None and timeout != synthesis.timeout)
+                ):
+                    raise ValueError("The Quick preset requires its fixed models, settings and a pinned local budget.")
+                timeout = synthesis.timeout
+            local_call_limit = plan.limits.local_calls
         session_id = prepared_id if prepared_id is not None else uuid4().hex
         mode = "hybrid" if hybrid else "local"
         owner = uuid4().hex
@@ -469,10 +623,10 @@ class SessionStore:
                 """, (mode, local_model, codex_model, revision, workflow_version, session_id, task, revision, session_id))
                 if updated.rowcount != 1:
                     raise ValueError("The session is not a draft at that revision. Review the current intake.")
-            if hybrid:
+            if cloud_stages:
                 self.connection.execute(
                     "INSERT INTO cloud_runs(session_id, codex_effort, max_calls) VALUES (?,?,?)",
-                    (session_id, codex_effort, len(CLOUD_STAGES)),
+                    (session_id, codex_effort, len(cloud_stages)),
                 )
             self.connection.execute("""
                 INSERT INTO execution_state(session_id, owner, context, timeout, settings_pinned, local_call_limit)
@@ -568,21 +722,43 @@ class SessionStore:
                 raise ValueError("The session state changed. Reload the current execution before resuming.")
             if saved["status"] not in ("paused", "failed", "cancelled", "interrupted"):
                 raise ValueError("The session status must be paused, failed, cancelled, or interrupted to resume.")
+            if (saved["workflow_version"] == LOCAL_ONLY_PRESET_WORKFLOW and state["context"] is None
+                    and context is not None and context != _DEFAULT_PRESET_CONTEXT):
+                raise ValueError("The original Local Only context is pinned at 8192 tokens.")
             if state["settings_pinned"] and any(state[key] is not None and value is not None and state[key] != value
                    for key, value in (("context", context), ("timeout", timeout))):
                 raise ValueError("The context and timeout are pinned for this execution. Start a newly reviewed run.")
             if saved["requirements_revision"] != (saved["registry"] or {}).get("revision"):
                 raise ValueError("The requirements revision changed. Start a newly reviewed run.")
-            completed = completed_stages(saved["steps"], hybrid, saved["workflow_version"])
-            pending = pending_cloud_stages(hybrid, completed)
+            version = saved["workflow_version"]
+            completed = completed_stages(saved["steps"], hybrid, version)
+            pending = pending_cloud_stages(hybrid, completed, version)
             if pending and not allow_cloud:
                 raise ValueError("Pending hybrid stages require fresh --allow-cloud authorization.")
             if hybrid:
-                self._check_cloud_progress(saved["cloud_usage"], completed)
+                self._check_cloud_progress(saved["cloud_usage"], completed, cloud_stage_order(hybrid, version))
             local_usage = saved["local_usage"]
             if local_usage["reserved"]:
                 raise ValueError("An outstanding local reservation must be reconciled before resuming.")
             self.require_local_budget(saved)
+            if "inherited_steps" in saved:
+                from .preset_run import preset_plan, validate_preset_inheritance
+
+                preset_context = state["context"]
+                replacement = saved.get("replacement")
+                if saved["rerun_plan_digest"] != self._rerun_graph_digest(
+                    asdict(preset_plan(context=preset_context, replacement=replacement)),
+                ):
+                    raise ValueError("The saved rerun plan differs from the current workflow definition.")
+                inherited_steps = saved["inherited_steps"]
+                self._validate_retained_attempts(
+                    session_id, saved["rerun_source_revision"], inherited_steps,
+                    {stage: self._rerun_step_fingerprints(step) for stage, step in inherited_steps.items()},
+                )
+                validate_preset_inheritance(
+                    saved["task"], inherited_steps, requirements=(saved["registry"] or {}).get("entries", ()),
+                    project_context=self.context_for_session(session_id), context=preset_context, replacement=replacement,
+                )
             saved["pending_cloud_stages"] = pending
             self.connection.execute("UPDATE sessions SET status='running', error=NULL WHERE id=?", (session_id,))
             self.connection.execute("""
@@ -598,12 +774,381 @@ class SessionStore:
         if self.schema_version == 5:
             return {"execution_revision": 1, "state_revision": 0, "context": None, "timeout": None, "settings_pinned": False}
         pinned = "settings_pinned" if self.schema_version >= 8 else "(context IS NOT NULL OR timeout IS NOT NULL) AS settings_pinned"
+        revision = "execution_revision" if self.schema_version >= 12 else "1 AS execution_revision"
         state = self.connection.execute(
-            f"SELECT state_revision, context, timeout, {pinned} FROM execution_state WHERE session_id=?", (session_id,),
+            f"SELECT state_revision, context, timeout, {pinned}, {revision} FROM execution_state WHERE session_id=?",
+            (session_id,),
         ).fetchone()
         if state is None:
             raise ValueError("The session has no execution state.")
-        return {"execution_revision": 1, **dict(state)}
+        return dict(state)
+
+    def list_rerun_drafts(self, session_id: str) -> list[dict]:
+        if self.schema_version < 11:
+            return []
+        return [
+            self._rerun_draft(row) for row in self.connection.execute(
+                "SELECT * FROM rerun_drafts WHERE session_id=? ORDER BY id", (session_id,),
+            )
+        ]
+
+    @staticmethod
+    def _rerun_draft(row) -> dict:
+        draft = dict(row)
+        payload = json.loads(draft.pop("plan_data"))
+        return {**draft, **payload}
+
+    @staticmethod
+    def _rerun_graph_digest(graph):
+        canonical = json.dumps(graph, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return sha256(canonical).hexdigest()
+
+    @staticmethod
+    def _rerun_step_fingerprints(step):
+        attempt_id = step.get("local_attempt_id")
+        fingerprints = {"local_attempt_id": attempt_id if type(attempt_id) is int and attempt_id > 0 else None}
+        for key in ("prompt_sha256", "stage_definition_sha256"):
+            value = step.get(key)
+            fingerprints[key] = value if isinstance(value, str) and _FINGERPRINT.fullmatch(value) else None
+        return fingerprints
+
+    def save_rerun_draft(self, session_id: str, stage: str, *, expected_state_revision: int,
+                         expected_execution_revision: int) -> dict:
+        """Store an immutable plan based on the completed execution's saved metadata."""
+        from .preset_run import preset_plan, preset_rerun_impact
+
+        if self.schema_version < 11:
+            raise ValueError("This database does not support rerun drafts.")
+        retained, invalidated = preset_rerun_impact(stage)
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            source = self._snapshot(session_id)
+            validate_rerun_draft_source(
+                source, expected_state_revision=expected_state_revision,
+                expected_execution_revision=expected_execution_revision,
+            )
+            if self.connection.execute(
+                "SELECT 1 FROM execution_state WHERE session_id=? AND owner IS NOT NULL", (session_id,),
+            ).fetchone() is not None:
+                raise ValueError("The source execution still has an active owner.")
+            execution = source["execution"]
+            revision = source["requirements_revision"]
+            existing = self.connection.execute(
+                "SELECT * FROM rerun_drafts WHERE session_id=? AND execution_revision=? AND stage=?",
+                (session_id, expected_execution_revision, stage),
+            ).fetchone()
+            if existing is not None:
+                return self._rerun_draft(existing)
+            source_draft_count = self.connection.execute(
+                "SELECT count(*) FROM rerun_drafts WHERE session_id=? AND execution_revision=?",
+                (session_id, expected_execution_revision),
+            ).fetchone()[0]
+            if source_draft_count >= _RERUN_DRAFT_LIMIT:
+                raise ValueError("This execution already has the maximum number of rerun drafts.")
+            draft_id = self.connection.execute(
+                "SELECT coalesce(max(id), 1) + 1 FROM rerun_drafts WHERE session_id=?", (session_id,),
+            ).fetchone()[0]
+            preset_context = _DEFAULT_PRESET_CONTEXT if execution["context"] is None else execution["context"]
+            graph = asdict(preset_plan(context=preset_context, replacement=source.get("replacement")))
+            payload = {
+                "retained": retained, "invalidated": invalidated,
+                "graph": graph, "graph_fingerprint": self._rerun_graph_digest(graph),
+                "source_execution_settings": {
+                    field: execution[field] for field in ("context", "timeout", "settings_pinned")
+                },
+                "source_fingerprints": {
+                    step["stage"]: self._rerun_step_fingerprints(step) for step in source["steps"]
+                },
+                **{key: source[key] for key in ("replacement", "replacement_source") if key in source},
+            }
+            row = self.connection.execute("""
+                INSERT INTO rerun_drafts (
+                    session_id, id, stage, state_revision, execution_revision, requirements_revision, plan_data
+                ) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING *
+            """, (session_id, draft_id, stage, expected_state_revision, expected_execution_revision, revision,
+                  json.dumps(payload, sort_keys=True, separators=(",", ":")))).fetchone()
+            return self._rerun_draft(row)
+
+    def validate_rerun_activation(self, session_id: str, draft_id: int, *, expected_state_revision: int,
+                                  expected_execution_revision: int) -> frozenset[str]:
+        """Check eligibility and return retained stage keys, including on an unmigrated v11 store."""
+        with self.connection:
+            self.connection.execute("BEGIN")
+            _, inherited = self._validated_rerun_source(
+                session_id, draft_id, expected_state_revision, expected_execution_revision,
+            )
+        return frozenset(inherited)
+
+    def _validated_rerun_source(self, session_id, draft_id, expected_state_revision, expected_execution_revision):
+        from .preset_run import preset_plan, preset_rerun_impact, validate_preset_inheritance
+
+        if self.schema_version < 11:
+            raise ValueError("The rerun draft does not exist in this session.")
+        source = self._snapshot(session_id)
+        validate_rerun_draft_source(
+            source, expected_state_revision=expected_state_revision,
+            expected_execution_revision=expected_execution_revision,
+        )
+        execution = source["execution"]
+        if not execution["settings_pinned"] or any(execution[key] is None for key in ("context", "timeout")):
+            raise ValueError("The source execution lacks saved browser context and timeout settings.")
+        state = self.connection.execute(
+            "SELECT owner FROM execution_state WHERE session_id=?", (session_id,),
+        ).fetchone()
+        if state["owner"] is not None:
+            raise ValueError("The source execution still has an active owner.")
+        row = self.connection.execute(
+            "SELECT * FROM rerun_drafts WHERE session_id=? AND id=?", (session_id, draft_id),
+        ).fetchone()
+        if row is None:
+            raise ValueError("The rerun draft does not exist in this session.")
+        draft = self._rerun_draft(row)
+        if (
+            draft["execution_revision"] != expected_execution_revision
+            or draft["state_revision"] != expected_state_revision
+            or draft["requirements_revision"] != source["requirements_revision"]
+            or draft["source_execution_settings"] != {
+                key: execution[key] for key in ("context", "timeout", "settings_pinned")
+            }
+        ):
+            raise ValueError("The rerun draft no longer matches the source execution.")
+        retained, invalidated = preset_rerun_impact(draft["stage"])
+        preset_context = execution["context"]
+        replacement = source.get("replacement")
+        if replacement is not None and replacement["stage"] in invalidated:
+            raise ValueError("This rerun would invalidate the approved replacement stage.")
+        graph_digest = self._rerun_graph_digest(asdict(preset_plan(context=preset_context, replacement=replacement)))
+        if (
+            draft["retained"] != retained or draft["invalidated"] != invalidated
+            or draft.get("replacement") != replacement or draft.get("replacement_source") != source.get("replacement_source")
+            or draft["graph_fingerprint"] != graph_digest or self._rerun_graph_digest(draft["graph"]) != graph_digest
+        ):
+            raise ValueError("The saved rerun plan differs from the current workflow definition.")
+        inherited_steps = {step["stage"]: step for step in source["steps"] if step["stage"] in retained}
+        self._validate_retained_attempts(session_id, expected_execution_revision, inherited_steps, draft["source_fingerprints"])
+        if source["local_usage"]["remaining"] is None:
+            raise LocalBudgetExhausted("This session lacks a pinned local call budget.")
+        self.require_local_budget({**source, "inherited_steps": inherited_steps, "steps": []})
+        validate_preset_inheritance(
+            source["task"], inherited_steps, requirements=(source["registry"] or {}).get("entries", ()),
+            project_context=self.context_for_session(session_id), context=preset_context, replacement=replacement,
+        )
+        return source, inherited_steps
+
+    def _validate_retained_attempts(self, session_id, revision, inherited_steps, reviewed):
+        attempt_revision = "execution_revision" if self.schema_version >= 12 else "1"
+        for stage, step in inherited_steps.items():
+            fingerprints = self._rerun_step_fingerprints(step)
+            if reviewed.get(stage) != fingerprints:
+                raise ValueError("A retained stage differs from its reviewed fingerprint.")
+            origin_revision = self._retained_origin_revision(session_id, revision, step)
+            if step["provider"] == "ollama" and (
+                not all(fingerprints.values()) or self.connection.execute(f"""
+                    SELECT 1 FROM local_attempts WHERE session_id=? AND {attempt_revision}=?
+                        AND stage=? AND id=? AND outcome='succeeded'
+                """, (session_id, origin_revision, stage, fingerprints["local_attempt_id"])).fetchone() is None
+            ):
+                raise ValueError("A retained local stage lacks verified input and attempt provenance.")
+
+    def _retained_origin_revision(self, session_id, revision, step):
+        while "inherited_from_revision" in step:
+            previous_revision = step["inherited_from_revision"]
+            if type(previous_revision) is not int or previous_revision < 1 or previous_revision != revision - 1:
+                raise ValueError("A retained stage has invalid checkpoint lineage.")
+            row = self.connection.execute("""
+                SELECT data FROM archived_steps WHERE session_id=? AND execution_revision=? AND stage=?
+            """, (session_id, previous_revision, step["stage"])).fetchone()
+            previous = json.loads(row["data"]) if row else None
+            if not isinstance(previous, dict) or step != {**previous, "inherited_from_revision": previous_revision}:
+                raise ValueError("A retained stage differs from its archived checkpoint.")
+            revision, step = previous_revision, previous
+        return revision
+
+    def replacement_preview(self, session_id):
+        """Find the failed stage associated with the latest applicable recorded attempt."""
+        with self.connection:
+            self.connection.execute("BEGIN")
+            _, preview, _, _ = self._replacement_source(session_id)
+        return preview
+
+    def _replacement_source(self, session_id):
+        from .preset_run import preset_plan, preset_stage_key
+
+        source = self._snapshot(session_id)
+        if (self.schema_version < 11 or source is None or source["workflow_version"] != LOCAL_ONLY_PRESET_WORKFLOW
+                or source["mode"] != "local" or source["status"] != "failed"
+                or source["execution"]["execution_revision"] != 1 or source["cloud_usage"] is not None):
+            raise ValueError("Only a failed original Local Only execution can replace an agent.")
+        execution = source["execution"]
+        if not execution["settings_pinned"] or any(execution[key] is None for key in ("context", "timeout")):
+            raise ValueError("The original execution lacks saved browser context and timeout settings.")
+        if source["requirements_revision"] != (source["registry"] or {}).get("revision"):
+            raise ValueError("The approved requirements changed. Start a newly reviewed run.")
+        if source["local_usage"]["reserved"] or self.connection.execute(
+            "SELECT owner FROM execution_state WHERE session_id=?", (session_id,),
+        ).fetchone()["owner"] is not None:
+            raise ValueError("The failed execution still has an active owner or reservation.")
+        stages = preset_plan(context=execution["context"]).stages
+        if len(source["steps"]) >= len(stages):
+            raise ValueError("The execution has no pending Local Only stage.")
+        failed = stages[len(source["steps"])]
+        stage = preset_stage_key(failed)
+        revision_filter = "AND execution_revision=1" if self.schema_version >= 12 else ""
+        attempt = self.connection.execute(f"""
+            SELECT id, outcome FROM local_attempts WHERE session_id=? AND stage=? {revision_filter}
+            ORDER BY id DESC LIMIT 1
+        """, (session_id, stage)).fetchone()
+        if attempt is None or attempt["outcome"] not in ("failed", "ambiguous", "not_dispatched"):
+            raise ValueError("The pending stage has no eligible recorded failed attempt.")
+        remaining = source["local_usage"]["remaining"]
+        if remaining is None or remaining < self._required_local_calls({**source, "replacement": {"stage": stage}}):
+            raise LocalBudgetExhausted("The remaining local call budget cannot replace the failed agent and finish this execution.")
+        inherited = {step["stage"]: step for step in source["steps"]}
+        fingerprints = {key: self._rerun_step_fingerprints(step) for key, step in inherited.items()}
+        self._validate_retained_attempts(session_id, execution["execution_revision"], inherited, fingerprints)
+        return source, {
+            "stage": stage, "model": failed.model, "agent_slot": failed.agent_slot, "attempt_id": attempt["id"],
+            "state_revision": execution["state_revision"], "execution_revision": execution["execution_revision"],
+        }, inherited, fingerprints
+
+    def validate_replacement_activation(self, session_id, *, stage, model, attempt_id, expected_state_revision,
+                                        expected_execution_revision) -> frozenset[str]:
+        with self.connection:
+            self.connection.execute("BEGIN")
+            _, draft = self._validated_replacement(
+                session_id, stage, model, attempt_id, expected_state_revision, expected_execution_revision,
+            )
+        return frozenset(draft["retained"])
+
+    def _validated_replacement(self, session_id, stage, model, attempt_id, expected_state_revision,
+                               expected_execution_revision):
+        from .preset_run import preset_plan, preset_stage_key, validate_preset_inheritance
+
+        source, preview, inherited, fingerprints = self._replacement_source(session_id)
+        if (preview["stage"] != stage or preview["attempt_id"] != attempt_id
+                or preview["execution_revision"] != expected_execution_revision
+                or preview["state_revision"] != expected_state_revision):
+            raise ValueError("The failed attempt or session state changed. Reload the current execution.")
+        if model == preview["model"]:
+            raise ValueError("Select a different installed model for the failed agent.")
+        execution = source["execution"]
+        context = execution["context"]
+        replacement = {"stage": stage, "model": model}
+        plan = preset_plan(context=context, replacement=replacement)
+        validate_preset_inheritance(
+            source["task"], inherited, requirements=(source["registry"] or {}).get("entries", ()),
+            project_context=self.context_for_session(session_id), context=context, replacement=replacement,
+        )
+        graph = asdict(plan)
+        draft = {
+            "retained": list(inherited),
+            "invalidated": [preset_stage_key(item) for item in plan.stages[len(inherited):]],
+            "graph": graph, "graph_fingerprint": self._rerun_graph_digest(graph),
+            "source_execution_settings": {
+                key: execution[key] for key in ("context", "timeout", "settings_pinned")
+            },
+            "source_fingerprints": fingerprints, "replacement": replacement,
+            "replacement_source": {key: preview[key] for key in ("attempt_id", "agent_slot", "model")},
+        }
+        return source, draft
+
+    @contextmanager
+    def activate_replacement(self, session_id, *, stage, model, attempt_id, expected_state_revision,
+                             expected_execution_revision):
+        """Record the approved replacement and claim it in the same transaction."""
+        owner = uuid4().hex
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            source, draft = self._validated_replacement(
+                session_id, stage, model, attempt_id, expected_state_revision, expected_execution_revision,
+            )
+            draft_id = 2
+            self.connection.execute("""
+                INSERT INTO rerun_drafts(
+                    session_id, id, stage, state_revision, execution_revision, requirements_revision, plan_data
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, (session_id, draft_id, stage, expected_state_revision, expected_execution_revision,
+                  source["requirements_revision"], json.dumps(draft, sort_keys=True, separators=(",", ":"))))
+            saved = self._claim_rerun(source, draft_id, owner)
+        with self._active_session(session_id, owner, local_budget_pinned=True) as checkpoint:
+            yield saved, checkpoint
+
+    @contextmanager
+    def activate_rerun(self, session_id: str, draft_id: int, *, expected_state_revision: int,
+                       expected_execution_revision: int):
+        """Claim a successor without editing the original checkpoints or granting new calls."""
+        owner = uuid4().hex
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            source, _ = self._validated_rerun_source(
+                session_id, draft_id, expected_state_revision, expected_execution_revision,
+            )
+            saved = self._claim_rerun(source, draft_id, owner)
+        with self._active_session(session_id, owner, local_budget_pinned=True) as checkpoint:
+            yield saved, checkpoint
+
+    def _claim_rerun(self, source, draft_id, owner):
+        session_id = source["id"]
+        archived = {
+            key: source[key] for key in ("status", "error", "execution", "local_usage", "requirement_history")
+        }
+        revision = source["execution"]["execution_revision"]
+        if revision > 1:
+            original_claim = self.connection.execute(
+                "SELECT rerun_draft_id, rerun_started_at FROM execution_state WHERE session_id=?", (session_id,),
+            ).fetchone()
+            archived.update(original_claim)
+        self.connection.execute(
+            "INSERT INTO archived_executions VALUES (?, ?, ?)", (session_id, revision, json.dumps(archived)),
+        )
+        self.connection.execute("""
+            INSERT INTO archived_steps(session_id, execution_revision, stage, position, data)
+            SELECT session_id, ?, stage, row_number() OVER (ORDER BY rowid), data FROM steps WHERE session_id=?
+        """, (revision, session_id))
+        self.connection.execute("DELETE FROM steps WHERE session_id=?", (session_id,))
+        self.connection.execute("UPDATE sessions SET status='running', error=NULL WHERE id=?", (session_id,))
+        self.connection.execute("""
+            UPDATE execution_state
+            SET owner=?, execution_revision=execution_revision + 1, rerun_draft_id=?, rerun_started_at=CURRENT_TIMESTAMP
+            WHERE session_id=?
+        """, (owner, draft_id, session_id))
+        self._event(session_id, "rerun_started")
+        return self._snapshot(session_id)
+
+    def _rerun_context(self, session_id, revision, archive=None):
+        if self.schema_version < 12 or revision == 1:
+            return {}
+        claim = archive if archive is not None else dict(self.connection.execute(
+            "SELECT rerun_draft_id, rerun_started_at FROM execution_state WHERE session_id=?", (session_id,),
+        ).fetchone())
+        row = self.connection.execute(
+            "SELECT execution_revision, plan_data FROM rerun_drafts WHERE session_id=? AND id=?",
+            (session_id, claim.get("rerun_draft_id")),
+        ).fetchone()
+        if row is None or row["execution_revision"] != revision - 1 or claim.get("rerun_started_at") is None:
+            raise ValueError("The rerun is missing its source execution.")
+        draft = json.loads(row["plan_data"])
+        retained = set(draft["retained"])
+        inherited = {
+            step["stage"]: json.loads(step["data"])
+            for step in self.connection.execute(
+                "SELECT stage, data FROM archived_steps WHERE session_id=? AND execution_revision=?",
+                (session_id, row["execution_revision"]),
+            ) if step["stage"] in retained
+        }
+        if set(inherited) != retained:
+            raise ValueError("The rerun is missing a retained checkpoint.")
+        if any(self._rerun_step_fingerprints(step) != draft["source_fingerprints"].get(stage)
+               for stage, step in inherited.items()):
+            raise ValueError("A retained stage differs from its reviewed fingerprint.")
+        return {
+            "rerun_started_at": claim["rerun_started_at"],
+            "rerun_source_revision": row["execution_revision"],
+            "rerun_plan_digest": draft["graph_fingerprint"],
+            "inherited_steps": inherited,
+            **({"replacement": draft["replacement"], "replacement_source": draft["replacement_source"]}
+               if "replacement" in draft else {}),
+        }
 
     def workflow_events(self, session_id, after=0, limit=100):
         if self.schema_version == 5:
@@ -611,19 +1156,37 @@ class SessionStore:
         if after < 0 or not 1 <= limit <= 100:
             raise ValueError("Select a valid event cursor and page size.")
         return [
-            {**dict(row), "version": 1, "execution_revision": 1, "state_revision": row["sequence"]}
+            {"execution_revision": 1, **dict(row), "version": 1, "state_revision": row["sequence"]}
             for row in self.connection.execute("""
                 SELECT * FROM workflow_events WHERE session_id=? AND sequence>? ORDER BY sequence LIMIT ?
             """, (session_id, after, limit))
         ]
+
+    def _execution_timing(self, session_id, revision):
+        unknown = {"started_at": None, "last_event_at": None}
+        if self.schema_version < 6:
+            return unknown
+        # Older event streams belong entirely to the original execution.
+        revision_filter = "AND execution_revision=:revision" if self.schema_version >= 12 else ""
+        row = self.connection.execute(f"""
+            SELECT created_at AS started_at, (
+                SELECT created_at FROM workflow_events
+                WHERE session_id=:session_id {revision_filter} ORDER BY sequence DESC LIMIT 1
+            ) AS last_event_at
+            FROM workflow_events
+            WHERE session_id=:session_id AND kind=:start_kind {revision_filter}
+            ORDER BY sequence LIMIT 1
+        """, {"session_id": session_id, "revision": revision,
+              "start_kind": "session_started" if revision == 1 else "rerun_started"}).fetchone()
+        return dict(row) if row is not None else unknown
 
     def _event(self, session_id, kind, stage=None):
         self.connection.execute("""
             UPDATE execution_state SET state_revision=state_revision + 1 WHERE session_id=?
         """, (session_id,))
         self.connection.execute("""
-            INSERT INTO workflow_events(session_id, sequence, kind, status, stage)
-            SELECT s.id, e.state_revision, ?, s.status, ?
+            INSERT INTO workflow_events(session_id, sequence, kind, status, stage, execution_revision)
+            SELECT s.id, e.state_revision, ?, s.status, ?, e.execution_revision
             FROM sessions AS s JOIN execution_state AS e ON e.session_id=s.id WHERE s.id=?
         """, (kind, stage, session_id))
 
@@ -634,12 +1197,15 @@ class SessionStore:
             "SELECT 1 FROM execution_state WHERE session_id=? AND owner=?", (session_id, owner),
         ).fetchone() is not None
 
-    def request_pause(self, session_id):
+    def request_pause(self, session_id, *, expected_execution_revision=None):
         with self.connection:
             updated = self.connection.execute("""
                 UPDATE sessions SET status='pausing' WHERE id=? AND status='running'
-                    AND EXISTS (SELECT 1 FROM execution_state WHERE session_id=? AND owner IS NOT NULL)
-            """, (session_id, session_id))
+                    AND EXISTS (
+                        SELECT 1 FROM execution_state WHERE session_id=? AND owner IS NOT NULL
+                            AND (? IS NULL OR execution_revision=?)
+                    )
+            """, (session_id, session_id, expected_execution_revision, expected_execution_revision))
             if updated.rowcount:
                 self._event(session_id, "pause_requested")
             return bool(updated.rowcount)
@@ -665,9 +1231,14 @@ class SessionStore:
             self._event(session_id, "session_paused")
         return bool(updated.rowcount)
 
-    def cancel_paused(self, session_id):
+    def cancel_paused(self, session_id, *, expected_execution_revision=None):
         with self.connection:
-            updated = self.connection.execute("UPDATE sessions SET status='cancelled' WHERE id=? AND status='paused'", (session_id,))
+            updated = self.connection.execute("""
+                UPDATE sessions SET status='cancelled' WHERE id=? AND status='paused'
+                    AND EXISTS (
+                        SELECT 1 FROM execution_state WHERE session_id=? AND (? IS NULL OR execution_revision=?)
+                    )
+            """, (session_id, session_id, expected_execution_revision, expected_execution_revision))
             if updated.rowcount:
                 self._event(session_id, "session_cancelled")
             return bool(updated.rowcount)
@@ -697,8 +1268,9 @@ class SessionStore:
                 count(CASE WHEN outcome='reserved' THEN 1 END) AS reserved
             FROM local_attempts WHERE session_id=?
         """, (session_id,)).fetchone()
-        attempts = self.connection.execute("""
-            SELECT id, stage, ordinal, outcome, created_at, finished_at FROM local_attempts
+        revision = "execution_revision" if self.schema_version >= 12 else "1 AS execution_revision"
+        attempts = self.connection.execute(f"""
+            SELECT id, stage, ordinal, outcome, created_at, finished_at, {revision} FROM local_attempts
             WHERE session_id=? ORDER BY id DESC LIMIT ?
         """, (session_id, _RECENT_LOCAL_ATTEMPTS)).fetchall()
         return {
@@ -719,6 +1291,8 @@ class SessionStore:
             completed = completed_stages(saved["steps"], hybrid, version)
             if stage != stage_order(hybrid, version)[len(completed)] or stage not in local_generation_stages(hybrid, version):
                 raise ValueError("The requested local stage is out of order or uses another provider.")
+            if stage in saved.get("inherited_steps", {}):
+                raise ValueError("A retained checkpoint cannot reserve a new local attempt.")
             local_usage = saved["local_usage"]
             if local_usage["reserved"]:
                 raise ValueError("This execution already holds a local reservation.")
@@ -726,34 +1300,41 @@ class SessionStore:
             if remaining is not None and remaining <= 0:
                 raise LocalBudgetExhausted("The local call budget for this execution is exhausted.")
             self.require_local_budget(saved)
-            if version == LOCAL_ONLY_PRESET_WORKFLOW and remaining is not None:
-                mandatory = local_generation_stages(hybrid, version, include_optional=False)
-                if stage not in mandatory and remaining <= sum(key not in completed for key in mandatory):
+            if workflow_preset(version) is not None and remaining is not None:
+                mandatory = _required_preset_local_stages(saved.get("replacement"), version=version)
+                if stage not in mandatory and remaining <= self._required_local_calls(saved):
                     raise LocalBudgetExhausted("The remaining local calls are reserved for required preset stages.")
+            revision = saved["execution"]["execution_revision"]
             attempt_id = self.connection.execute("""
-                INSERT INTO local_attempts(session_id, stage, ordinal, owner, outcome)
-                SELECT ?, ?, coalesce(max(ordinal), 0) + 1, ?, 'reserved'
-                FROM local_attempts WHERE session_id=? AND stage=?
+                INSERT INTO local_attempts(session_id, stage, ordinal, owner, outcome, execution_revision)
+                SELECT ?, ?, coalesce(max(ordinal), 0) + 1, ?, 'reserved', ?
+                FROM local_attempts WHERE session_id=? AND stage=? AND execution_revision=?
                 RETURNING id
-            """, (session_id, stage, owner, session_id, stage)).fetchone()["id"]
+            """, (session_id, stage, owner, revision, session_id, stage, revision)).fetchone()["id"]
             self._event(session_id, "local_reserved", stage)
             return attempt_id
 
     @staticmethod
+    def _required_local_calls(saved):
+        version = saved["workflow_version"]
+        if workflow_preset(version) is not None:
+            completed = {step["stage"] for step in saved["steps"]} | saved.get("inherited_steps", {}).keys()
+            return len(_required_preset_local_stages(saved.get("replacement"), version=version) - completed)
+        return minimum_local_calls_remaining(saved["steps"], saved["mode"] == "hybrid", version)
+
+    @staticmethod
     def require_local_budget(saved):
         remaining = saved["local_usage"]["remaining"]
-        if remaining is not None and remaining < minimum_local_calls_remaining(
-            saved["steps"], saved["mode"] == "hybrid", saved["workflow_version"],
-        ):
+        if remaining is not None and remaining < SessionStore._required_local_calls(saved):
             raise LocalBudgetExhausted("The remaining local call budget cannot finish this execution.")
 
-    def _check_cloud_progress(self, usage, completed):
+    def _check_cloud_progress(self, usage, completed, cloud_stages):
         if usage is None:
             raise ValueError("This hybrid session has no cloud usage ledger.")
-        expected = [stage for stage in CLOUD_STAGES if stage in completed]
+        expected = [stage for stage in cloud_stages if stage in completed]
         if any(stage not in expected for stage in usage["attempted_stages"]):
             raise ValueError("A cloud attempt was recorded without a checkpoint. Start a newly authorized run.")
-        if usage["attempted_stages"] != expected or len(CLOUD_STAGES) - len(expected) > usage["remaining"]:
+        if usage["attempted_stages"] != expected or len(cloud_stages) - len(expected) > usage["remaining"]:
             raise ValueError("The cloud checkpoints and usage ledger do not agree.")
 
     def reserve_cloud(self, session_id, stage, *, owner=None):
@@ -763,9 +1344,10 @@ class SessionStore:
             if saved is None or saved["status"] != "running" or saved["mode"] != "hybrid" or not self._owns(session_id, owner):
                 raise ValueError("Cloud attempts require an active hybrid session.")
             version = saved["workflow_version"]
+            cloud_stages = cloud_stage_order(True, version)
             completed = completed_stages(saved["steps"], hybrid=True, workflow_version=version)
-            self._check_cloud_progress(saved["cloud_usage"], completed)
-            if stage not in CLOUD_STAGES or stage != stage_order(True, version)[len(completed)]:
+            self._check_cloud_progress(saved["cloud_usage"], completed, cloud_stages)
+            if stage not in cloud_stages or stage != stage_order(True, version)[len(completed)]:
                 raise ValueError("The requested cloud stage is out of order.")
             self.require_local_budget(saved)
             self.connection.execute(
@@ -795,7 +1377,7 @@ class SessionStore:
             elif isinstance(error, ProviderError) and error.outcome == "not_dispatched":
                 release_cloud = error.stage
             terminal_kwargs = {"owner": owner}
-            if release_cloud in CLOUD_STAGES:
+            if release_cloud is not None:
                 terminal_kwargs["release_cloud"] = release_cloud
             if isinstance(error, ProviderError) and error.outcome in ("not_dispatched", "failed"):
                 terminal_kwargs["local_failure"] = (error.stage, error.outcome)
@@ -856,43 +1438,66 @@ class SessionStore:
                 self.connection.execute("UPDATE execution_state SET owner=NULL WHERE session_id=?", (session_id,))
                 self._event(session_id, "session_interrupted")
 
-    def _checkpoint(self, session_id: str, step: dict, owner: str, *, settle_pause=True):
+    def _checkpoint(self, session_id: str, step: dict, owner: str, *, settle_pause=True, inherit=False):
         paused = False
         with self.connection:
             self.connection.execute("BEGIN IMMEDIATE")
             state = self.connection.execute(
-                """SELECT s.mode, s.status, s.workflow_version, e.local_call_limit
+                """SELECT s.mode, s.status, s.workflow_version, e.local_call_limit, e.execution_revision
                 FROM sessions AS s JOIN execution_state AS e ON s.id=e.session_id WHERE s.id=?""", (session_id,),
             ).fetchone()
             if state is None or state["status"] not in ("running", "pausing") or not self._owns(session_id, owner):
                 raise ValueError("Checkpoints require an active session.")
-            order = stage_order(state["mode"] == "hybrid", state["workflow_version"])
-            if state["workflow_version"] >= REBUTTAL_WORKFLOW:
+            rerun = self._rerun_context(session_id, state["execution_revision"])
+            inherited_steps = rerun.get("inherited_steps", {})
+            inherited = inherited_steps.get(step["stage"])
+            if inherit:
+                if inherited != step or self.connection.execute(
+                    "SELECT 1 FROM local_attempts WHERE session_id=? AND outcome='reserved'", (session_id,),
+                ).fetchone() is not None:
+                    raise ValueError("The checkpoint is not available for inheritance.")
+                step = {**step, "inherited_from_revision": rerun["rerun_source_revision"]}
+            elif inherited is not None or "inherited_from_revision" in step:
+                raise ValueError("The retained stage requires a verified inherited checkpoint.")
+            hybrid = state["mode"] == "hybrid"
+            version = state["workflow_version"]
+            preset = workflow_preset(version)
+            order = stage_order(hybrid, version)
+            if version >= REBUTTAL_WORKFLOW:
                 previous = tuple(row["stage"] for row in self.connection.execute(
                     "SELECT stage FROM steps WHERE session_id=? ORDER BY rowid", (session_id,),
                 ))
                 if (*previous, step["stage"]) != order[:len(previous) + 1]:
                     raise ValueError("The workflow checkpoint is out of order.")
-            if step.get("provider") == "codex" or (state["mode"] == "hybrid" and step["stage"] in CLOUD_STAGES):
+            is_cloud_stage = step["stage"] in cloud_stage_order(hybrid, version)
+            if step.get("provider") == "codex" and not is_cloud_stage:
+                raise ValueError("This stage does not permit a cloud checkpoint.")
+            if is_cloud_stage:
                 reserved = self.connection.execute(
                     "SELECT 1 FROM cloud_attempts WHERE session_id=? AND stage=?", (session_id, step["stage"]),
                 ).fetchone()
                 if reserved is None or step.get("provider") != "codex":
                     raise ValueError("A cloud checkpoint requires a matching recorded cloud attempt.")
-            if state["workflow_version"] == LOCAL_ONLY_PRESET_WORKFLOW and step.get("skip_reason") == "local_budget":
+            if not inherit and preset is not None and step.get("skip_reason") == "local_budget":
                 remaining = self._local_usage(session_id)["remaining"]
-                required = local_generation_stages(False, LOCAL_ONLY_PRESET_WORKFLOW, include_optional=False)
-                if remaining is None or remaining > sum(stage not in previous for stage in required):
+                required = _required_preset_local_stages(rerun.get("replacement"), version=version)
+                if step["stage"] in required:
+                    name = "Local Only" if preset == "local_only" else "Quick"
+                    raise ValueError(f"A required {name} stage cannot be skipped for local budget.")
+                if remaining is None or remaining > sum(
+                    stage not in previous and stage not in inherited_steps for stage in required
+                ):
                     raise ValueError("An optional stage can only be skipped for budget when the required calls remain.")
-            self._complete_local_attempt(session_id, step, owner, limit=state["local_call_limit"])
+            if not inherit:
+                self._complete_local_attempt(session_id, step, owner, limit=state["local_call_limit"])
             self.connection.execute(
                 "INSERT INTO steps(session_id, stage, data) VALUES (?, ?, ?)",
                 (session_id, step["stage"], json.dumps(step)),
             )
-            if state["workflow_version"] == LOCAL_ONLY_PRESET_WORKFLOW:
+            if preset is not None:
                 self._snapshot(session_id)
             if step["stage"] == order[-1]:
-                if has_final_verification(state["workflow_version"]) and state["workflow_version"] != LOCAL_ONLY_PRESET_WORKFLOW:
+                if has_final_verification(version) and preset is None:
                     self._snapshot(session_id)
                 self.connection.execute(
                     "UPDATE sessions SET status='complete' WHERE id=?", (session_id,),
@@ -947,6 +1552,11 @@ class SessionStore:
                 self._event(session_id, f"session_{status}")
 
     def _release_cloud_reservation(self, session_id, stage):
+        session = self.connection.execute(
+            "SELECT mode, workflow_version FROM sessions WHERE id=?", (session_id,),
+        ).fetchone()
+        if session is None or stage not in cloud_stage_order(session["mode"] == "hybrid", session["workflow_version"]):
+            return
         released = self.connection.execute(
             """DELETE FROM cloud_attempts WHERE session_id=? AND stage=?
             AND NOT EXISTS (SELECT 1 FROM steps WHERE session_id=? AND stage=?)""",
@@ -958,11 +1568,11 @@ class SessionStore:
     def recent(self) -> list[dict]:
         return [dict(row) for row in self.connection.execute("SELECT * FROM sessions ORDER BY rowid DESC LIMIT 50")]
 
-    def get(self, session_id: str, *, include_evidence=False) -> dict | None:
+    def get(self, session_id: str, *, include_evidence=False, execution_revision=None) -> dict | None:
         evidence_snapshot = None
         with self.connection:
             self.connection.execute("BEGIN")
-            session = self._snapshot(session_id)
+            session = self._snapshot(session_id, execution_revision=execution_revision)
             if include_evidence and session is not None and session["status"] == "complete":
                 revision = session["requirements_revision"]
                 if revision is not None:
@@ -973,19 +1583,38 @@ class SessionStore:
             )
         return session
 
-    def _snapshot(self, session_id: str) -> dict | None:
+    def _snapshot(self, session_id: str, *, execution_revision=None) -> dict | None:
         row = self.connection.execute("SELECT * FROM sessions WHERE id=?", (session_id,)).fetchone()
         if row is None:
             return None
+        row = dict(row)
+        execution = self._execution(session_id)
+        archived = None
+        if execution_revision is not None and execution_revision != execution["execution_revision"]:
+            if self.schema_version < 12:
+                return None
+            archive = self.connection.execute("""
+                SELECT data FROM archived_executions WHERE session_id=? AND execution_revision=?
+            """, (session_id, execution_revision)).fetchone()
+            if archive is None:
+                return None
+            archived = json.loads(archive["data"])
+            execution = archived["execution"]
+            row.update(status=archived["status"], error=archived["error"])
+            records = self.connection.execute("""
+                SELECT stage, data FROM archived_steps WHERE session_id=? AND execution_revision=? ORDER BY position
+            """, (session_id, execution_revision))
+        else:
+            records = self.connection.execute(
+                "SELECT stage, data FROM steps WHERE session_id=? ORDER BY rowid", (session_id,),
+            )
         steps = []
-        for record in self.connection.execute(
-            "SELECT stage, data FROM steps WHERE session_id=? ORDER BY rowid", (session_id,),
-        ):
+        for record in records:
             step = json.loads(record["data"])
             if not isinstance(step, dict) or step.get("stage") != record["stage"]:
                 raise ValueError("The stored checkpoint does not match its stage key.")
             steps.append(step)
-        history = [
+        history = archived["requirement_history"] if archived is not None else [
             {"revision": version["revision"], "created_at": version["created_at"],
              "entries": json.loads(version["entries"])}
             for version in self.connection.execute(
@@ -1008,7 +1637,9 @@ class SessionStore:
             (version["entries"] for version in history if version["revision"] == revision), None,
         )
         final_checkpoint_saved = final is not None
-        if row["workflow_version"] == LOCAL_ONLY_PRESET_WORKFLOW:
+        rerun = self._rerun_context(session_id, execution["execution_revision"], archived)
+        preset = workflow_preset(row["workflow_version"])
+        if preset is not None:
             from .preset_run import preset_report
 
             # The last checkpoint is audited inside its transaction before marking the session complete.
@@ -1018,7 +1649,18 @@ class SessionStore:
             )
             if approved is None:
                 raise ValueError("The approved revision for the stored preset is missing.")
-            report = preset_report(steps, row["task"], approved)
+            if rerun:
+                inherited = rerun["inherited_steps"]
+                for step in steps:
+                    source_step = inherited.get(step["stage"])
+                    if source_step is not None and step != {
+                        **source_step, "inherited_from_revision": rerun["rerun_source_revision"],
+                    }:
+                        raise ValueError("The inherited checkpoint differs from its original.")
+            preset_context = _DEFAULT_PRESET_CONTEXT if execution["context"] is None else execution["context"]
+            report = preset_report(
+                steps, row["task"], approved, context=preset_context, replacement=rerun.get("replacement"), preset=preset,
+            )
         else:
             problem_solving = row["workflow_version"] == PROBLEM_SOLVING_WORKFLOW
             report = findings_report(steps, row["task"], approved, quarantine=problem_solving)
@@ -1033,14 +1675,17 @@ class SessionStore:
             SELECT catalog_revision FROM session_agent_catalog WHERE session_id=?
         """, (session_id,)).fetchone() if self.schema_version >= 8 else None
         return {
-            **dict(row), "steps": steps, "final": final, "registry": registry,
+            **row, "steps": steps, "final": final, "registry": registry,
             "template": workflow_template(row["workflow_version"]),
-            **({"preset": "local_only"} if row["workflow_version"] == LOCAL_ONLY_PRESET_WORKFLOW else {}),
-            "execution": self._execution(session_id),
+            **({"preset": preset} if preset is not None else {}),
+            "execution": execution,
+            "execution_timing": self._execution_timing(session_id, execution["execution_revision"]),
             "agent_catalog_revision": pinned_catalog["catalog_revision"] if pinned_catalog else None,
             "cloud_usage": self._cloud_usage(session_id),
-            "local_usage": self._local_usage(session_id),
+            "local_usage": archived["local_usage"] if archived is not None else self._local_usage(session_id),
             "requirement_history": history,
             "stale_stages": [step["stage"] for step in steps] if stale else [],
+            **({"archived_execution": True} if archived is not None else {}),
+            **rerun,
             **report,
         }

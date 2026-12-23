@@ -46,6 +46,9 @@ def fixture_ollama(model="", *, timeout=120, context=8192, check_cancelled=None)
                 ]}
                 return Generation(json.dumps(report), "browser-test-model", {})
             if model in ("gemma4:12b", "gpt-oss:20b"):
+                if (inputs["task"] == "Replace the failed reviewer in the browser fixture."
+                        and model == "gpt-oss:20b" and "findings" in (format_schema or {}).get("properties", {})):
+                    raise ProviderError("The fixture reviewer failed.", outcome="failed")
                 return Generation('{"findings":[]}' if format_schema else "Validate CSV offline.", model, {})
             output = super().generate(prompt, format_schema=format_schema)
             if format_schema is None:
@@ -63,12 +66,13 @@ def fixture_ollama(model="", *, timeout=120, context=8192, check_cancelled=None)
     )
 
 
-def fixture_codex(check_cancelled):
+def fixture_codex(check_cancelled, **_settings):
     class CodexFixture:
         def generate(self, prompt):
             check_cancelled()
             inputs = json.loads(prompt)["input"]
-            result = "Hybrid synthesis keeps the input intact." if "revised_ollama_proposal" in inputs else "Codex draft."
+            synthesis = "revised_ollama_proposal" in inputs or "candidates" in inputs
+            result = "Hybrid synthesis keeps the input intact." if synthesis else "Codex draft."
             return Generation(result, "codex-fixture", {})
     return CodexFixture()
 

@@ -10,7 +10,7 @@ AI Council is a local-first workspace for generating, reviewing and verifying de
 | `ai_council/workflow.py`, `workflow_plan.py`, `preset_run.py` | Workflow definitions, plan preview, provider routing and replay of ordered checkpoints |
 | `ai_council/requirements.py`, `evidence.py` | Versioned requirements and revision-scoped file evidence with hash drift detection |
 | `ai_council/findings.py`, `rebuttal.py`, `final_verification.py` | Structured review, proposer decisions and final coverage with source validation |
-| `ai_council/sessions.py` | SQLite schema v10, schema migration, stage checkpoints, stale stages and local/cloud attempt accounting |
+| `ai_council/sessions.py` | SQLite schema v13, schema migration, stage checkpoints, stale stages, rerun drafts and local/cloud attempt accounting |
 | `ai_council/providers.py`, `workload.py` | Ollama HTTP and native Codex CLI adapters, workspace-wide local workload lock |
 | `ai_council/local_runs.py`, `web.py`, `exports.py` | Loopback FastAPI worker, exact cloud previews, cancellation, SSE progress, history and read-only export |
 | `web/` | React and TypeScript client built with Vite and Tailwind CSS |
@@ -46,9 +46,17 @@ The v5 store keys `steps` and `cloud_attempts` by `(session_id, stage)`. Step ro
 
 ### Local Only preset
 
-Workflow v5 resolves a fixed Local Only definition. Its graph and model routing remain stable for replay. Checkpoints retain round and agent-slot metadata, and the final two stage keys use the existing history and export names. The SQLite schema is unchanged. The worker runs one Ollama model at a time under the host workload lock. It changes residency after a clean generation and leaves unrelated or ambiguous residency for Ollama to settle.
+Workflow v5 resolves a fixed Local Only graph and model routing. New runs can explicitly select 16,384 context tokens before preview and launch. The 8,192-token recipe remains the default and preserves existing fingerprints. Resume and rerun use the context pinned at launch. Checkpoints retain round and agent-slot metadata, and the final two stage keys use the existing history and export names. The worker runs one Ollama model at a time under the host workload lock. It changes residency after a clean generation and leaves unrelated or ambiguous residency for Ollama to settle.
 
-The Local Only execution window is measured from session creation and includes pauses. The ledger caps local attempts at ten and protects remaining calls for required stages. Deterministic system checkpoints record a skipped round, rebuttal or revision. Structured findings keep exact source references and duplicate findings cannot trigger another rebuttal. Coverage claims without an exact matching excerpt are recorded as unresolved. The browser supports pause, resume and export for v5.
+The Local Only execution window starts when an execution is launched and includes pauses. The ledger caps local attempts at ten across the session and protects remaining calls for required stages. Deterministic system checkpoints record a skipped round, rebuttal or revision. Structured findings keep exact source references and duplicate findings cannot trigger another rebuttal. Coverage claims without an exact matching excerpt are recorded as unresolved. The browser supports pause, resume and export for v5.
+
+The completed-session rerun preview follows transitive data dependencies from the selected v5 stage. Ordering edges serialize execution without feeding data into a later stage. For example, the analyst's blind proposal can be reused after changing the lead proposal. The endpoint is read-only, and the runner materializes retained checkpoints in plan order with their original attempt references.
+
+New v5 provider checkpoints record the SHA-256 digest of the exact UTF-8 prompt passed to the adapter and a separate digest of the canonical stage definition and output schema. These fields contain digests only. Reuse verifies both digests, the source attempt, the requested Ollama model tag, and the retained prerequisites. Resolving model tags to immutable installed artifacts remains open. Provider checkpoints with unknown digests are readable in history and ineligible for reuse.
+
+Schema v11 introduced immutable rerun drafts and v12 introduced successor execution. Schema v13 scopes drafts to a source execution and stage. Under the workload lock, activation checks eligibility read-only and rechecks it in the write transaction that archives the source and claims the next revision. Inherited checkpoints reference their immediate predecessor and trace back to the successful attempt where originally generated. Inheritance charges zero calls. Regenerated attempts have revision-scoped ordinals and draw from the original session budget. Exports select the current execution by default, or a specific completed execution through `execution_revision`.
+
+A failed original Local Only execution with a recorded attempt can instead create its successor by replacing the model of the failed agent. The selected installed tag applies to the failed stage and subsequent stages assigned to the same agent slot. The successfully saved prefix remains eligible for inheritance under its original routing. The failed target remains required until checkpointed, even if it is normally optional. The original partial execution remains readable through its revision. Pause and cancel requests target the displayed execution revision so stale browser controls cannot change the successor.
 
 ## Execution contract for new work
 

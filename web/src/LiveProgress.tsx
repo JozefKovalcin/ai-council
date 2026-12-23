@@ -13,8 +13,8 @@ type Preview = {
   cloud_review: boolean
 }
 
-export function LiveProgress({ id, stageLabel, pausing: savedPausing }: {
-  id: string; stageLabel: (stage: string) => string; pausing: boolean
+export function LiveProgress({ id, executionRevision, stageLabel, pausing: savedPausing }: {
+  id: string; executionRevision: number; stageLabel: (stage: string) => string; pausing: boolean
 }) {
   const [preview, setPreview] = useState<Preview>()
   const [requesting, setRequesting] = useState(false)
@@ -38,7 +38,7 @@ export function LiveProgress({ id, stageLabel, pausing: savedPausing }: {
     setRequesting(true)
     setError('')
     try {
-      const response = await fetch(`/api/sessions/${id}/${action}`, { method: 'POST' })
+      const response = await fetch(`/api/sessions/${id}/${action}?execution_revision=${executionRevision}`, { method: 'POST' })
       if (response.status === 202) {
         if (action === 'pause') setPauseRequested(true)
         else setCancelRequested(true)

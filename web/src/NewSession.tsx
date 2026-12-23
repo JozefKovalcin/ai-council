@@ -133,7 +133,7 @@ export function NewSession({ onStarted }: { onStarted: (id: string) => void }) {
         </fieldset>
       </form>
       <WorkflowPresetPreview taskLimit={taskLimit} submitting={submitting}
-        onStart={(task) => start('/api/sessions/preset', { preset: 'local_only', task })} />
+        onStart={(preset, task, context) => start('/api/sessions/preset', { preset, task, context })} />
     </div>
   )
 }

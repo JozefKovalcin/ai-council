@@ -1,6 +1,24 @@
 import { expect, test } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
 
+test('opens recent sessions by status on the dashboard', async ({ page }) => {
+  await page.goto('/#dashboard')
+  const dashboard = page.getByRole('main', { name: 'Dashboard' })
+  await expect(dashboard.getByRole('heading', { name: 'Dashboard' })).toBeVisible()
+  await expect(dashboard.getByRole('region', { name: 'Recently completed' })
+    .getByRole('link', { name: /Validate CSV offline without changing the source/ })).toBeVisible()
+  const failed = dashboard.getByRole('region', { name: 'Needs attention' })
+    .getByRole('link', { name: /Review a saved draft/ })
+  await expect(failed).toBeVisible()
+  for (const width of [320, 768, 1024, 1440]) {
+    await page.setViewportSize({ width, height: 900 })
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width)
+  }
+  await failed.focus()
+  await page.keyboard.press('Enter')
+  await expect(page.getByRole('main').getByRole('heading', { name: 'Review a saved draft.' })).toBeVisible()
+})
+
 test('opens saved history, coverage, checkpoints and older sessions from SQLite', async ({ context, page, baseURL }) => {
   const unexpectedRequests: string[] = []
   page.on('request', (request) => {

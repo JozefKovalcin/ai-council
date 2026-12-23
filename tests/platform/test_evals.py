@@ -17,7 +17,10 @@ class EvalsGateTests(unittest.TestCase):
         self.assertEqual(report["failed"], 0)
         self.assertEqual(report["guardrail_pass_rate"], 1.0)
         self.assertEqual(report["pipeline_pass_rate"], 1.0)
-        self.assertGreaterEqual(report["total"], 45)
+        self.assertGreaterEqual(report["total"], 46)
+        preset = next(case for case in report["cases"] if case["id"] == "pipe-04-local-only-v5")
+        self.assertTrue(preset["passed"], preset["detail"])
+        self.assertIn("local_calls=8, blind_proposals=True, cloud_free=True", preset["detail"])
 
     def test_cli_writes_json_and_markdown_reports(self):
         with tempfile.TemporaryDirectory() as tmp:

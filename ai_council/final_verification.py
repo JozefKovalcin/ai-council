@@ -1,6 +1,4 @@
-import json
-
-from .findings import _unique_keys
+from .findings import _parse_dialogue_json
 from .providers import ProviderError
 
 
@@ -43,10 +41,7 @@ def verification_targets(requirements, findings):
 
 def parse_verification(raw, targets, synthesis, *, downgrade_invalid_citations=False):
     expected = {target["id"]: target["kind"] for target in targets}
-    try:
-        body = json.loads(raw, object_pairs_hook=_unique_keys)
-    except (ValueError, RecursionError):
-        raise ProviderError("The final reviewer returned invalid JSON.") from None
+    body = _parse_dialogue_json(raw, "The final reviewer returned invalid JSON.")
     if not isinstance(body, dict) or set(body) != {"assessments"} or not isinstance(body["assessments"], list):
         raise ProviderError("The final reviewer returned an invalid assessment report.")
     assessments = {}

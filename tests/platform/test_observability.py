@@ -38,6 +38,11 @@ class MetricsUnitTests(unittest.TestCase):
         )
         self.assertEqual(normalize_route("/assets/index-abc123.js"), "/assets/:asset")
         self.assertEqual(normalize_route("/healthz"), "/healthz")
+        self.assertEqual(normalize_route("/api/sessions/preset"), "/api/sessions/preset")
+        self.assertEqual(normalize_route(f"/api/sessions/{sid}/requirements/revise"), "/api/sessions/:id/requirements/revise")
+        self.assertEqual(normalize_route(f"/api/sessions/{sid}/rerun-preview"), "/api/sessions/:id/rerun-preview")
+        self.assertEqual(normalize_route(f"/api/sessions/{sid}/private-value"), "/api/other")
+        self.assertEqual(normalize_route("/api/arbitrary-value"), "/api/other")
 
     def test_classify_guardrail_error(self):
         self.assertEqual(
@@ -146,6 +151,44 @@ class MetricsUnitTests(unittest.TestCase):
             self.assertIn('ai_council_budget_utilization_ratio{budget="cloud_attempts"} 0.5', text)
             self.assertIn('ai_council_budget_utilization_ratio{budget="local_attempts"} 0.333333', text)
             self.assertIn('guardrail="citation_verbatim"', text)
+
+    def test_preset_metrics_use_stage_labels_and_keep_quarantined_claims_separate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "council.sqlite3"
+            with sqlite3.connect(db) as conn:
+                conn.executescript(
+                    """
+                    CREATE TABLE sessions (id TEXT, mode TEXT, status TEXT, local_model TEXT,
+                                           codex_model TEXT, error TEXT, workflow_version INTEGER);
+                    CREATE TABLE steps (session_id TEXT, stage TEXT, data TEXT);
+                    CREATE TABLE local_attempts (stage TEXT, ordinal INTEGER);
+                    INSERT INTO sessions VALUES ('s1','local','complete','gemma4:12b',NULL,NULL,5);
+                    INSERT INTO sessions VALUES (
+                        's2','local','failed','gemma4:12b',NULL,
+                        'independent_proposals:0:independent-analyst: The Ollama stage time limit expired.',5
+                    );
+                    INSERT INTO local_attempts VALUES ('cross_examination:1:critical-reviewer',2);
+                    INSERT INTO local_attempts VALUES ('cross_examination:2:devils-advocate',2);
+                    INSERT INTO local_attempts VALUES ('cross_examination:2:devils-advocate',3);
+                    """
+                )
+                conn.execute("INSERT INTO steps VALUES ('s1','cross_examination:1:critical-reviewer',?)", (
+                    json.dumps({"provider": "ollama", "model": "gpt-oss:20b",
+                                "rejected_findings": [{"summary": "PRIVATE CLAIM"}]}),
+                ))
+                conn.execute("INSERT INTO steps VALUES ('s1','revision:1:prompt-engineer',?)", (
+                    json.dumps({"provider": "system", "seconds": 0}),
+                ))
+            conn.close()
+            before = db.read_bytes()
+            first = PlatformMetrics().render_prometheus(db)
+            self.assertEqual(PlatformMetrics().render_prometheus(db), first)
+            self.assertEqual(db.read_bytes(), before)
+            self.assertIn('ai_council_stage_retries_total{stage="cross_examination"} 3.0', first)
+            self.assertIn('ai_council_review_citation_rejections_total{stage="cross_examination",provider="ollama",model="gpt-oss:20b"} 1.0', first)
+            self.assertIn('ai_council_guardrail_failures_total{model="gpt-oss:20b",stage="independent_proposals",guardrail="provider_timeout"} 1.0', first)
+            self.assertNotIn('stage="revision"', first)
+            self.assertNotIn("PRIVATE CLAIM", first)
 
     def test_structured_json_log_allowlists_fields(self):
         buf = io.StringIO()

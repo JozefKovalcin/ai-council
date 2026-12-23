@@ -1,11 +1,12 @@
 import asyncio
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import asdict
+from datetime import datetime, timezone
 from pathlib import Path
 import sqlite3
 from typing import Annotated, Literal
 
-from fastapi import Depends, FastAPI, HTTPException, Path as PathParam, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Path as PathParam, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from fastapi.sse import EventSourceResponse, ServerSentEvent
@@ -18,15 +19,19 @@ from .agent_routes import create_agent_router
 from .evidence import EvidenceRegistry
 from .exports import build_export, render_export
 from .local_runs import DEFAULT_PROVIDER_TIMEOUT, DraftConflict, LocalRuns, ResumeConflict, UnknownLocalModel
-from .preset_run import preset_plan, preset_seconds_remaining
+from .preset_run import preset_plan, preset_rerun_impact, preset_seconds_remaining
 from .project_context import ContextSelectionError
 from .model_routes import create_model_router
 from .project_routes import create_project_router
 from .providers import CODEX_DEFAULT_MODEL, Codex, Ollama, ProviderError, find_codex
 from .requirements import manual_requirements
-from .sessions import DATABASE, PROJECT_ROOT, CloudApprovalExpired, open_history, open_store
+from .sessions import (
+    DATABASE, PROJECT_ROOT, CloudApprovalExpired, LocalBudgetExhausted, SessionStore,
+    open_history, open_store, validate_rerun_draft_source,
+)
 from .workflow import (
-    LOCAL_ONLY_PRESET_WORKFLOW, TEMPLATE_WORKFLOWS, minimum_local_calls_remaining, validate_task, workflow_template,
+    LOCAL_ONLY_PRESET_WORKFLOW, QUICK_PRESET_WORKFLOW, TEMPLATE_WORKFLOWS, validate_task, workflow_preset,
+    workflow_template,
 )
 from .workflow_plan import resolve_workflow_plan
 from .workload import WorkloadBusy, workspace_workload
@@ -34,9 +39,11 @@ from .workload import WorkloadBusy, workspace_workload
 
 WEB_BUILD = PROJECT_ROOT / "web" / "dist"
 SESSION_ID = Annotated[str, PathParam(pattern=r"^[a-f0-9]{32}$")]
+EXECUTION_REVISION = Annotated[int, Query(ge=1, le=2**63 - 1)]
 RUN_BODY_LIMIT = 20_000
 OLLAMA_UNAVAILABLE = "Ollama is unavailable. Start it and try again."
 PRESET_TIME_EXPIRED = "The Local Only session time limit expired. Start a new session."
+QUICK_TIME_EXPIRED = "The Quick session time limit expired. Start a new session."
 WorkflowTemplate = Literal["master_prompt", "problem_solving"]
 
 
@@ -49,7 +56,7 @@ class SessionSummary(BaseModel):
     codex_model: str | None
     created_at: str
     template: WorkflowTemplate = "master_prompt"
-    preset: Literal["local_only"] | None = None
+    preset: Literal["local_only", "quick"] | None = None
 
 
 class Checkpoint(BaseModel):
@@ -64,6 +71,7 @@ class Checkpoint(BaseModel):
     agent_slot: str | None = None
     round: int | None = None
     skip_reason: str | None = None
+    inherited_from_revision: int | None = None
 
 
 class Assessment(BaseModel):
@@ -141,6 +149,11 @@ class LocalBudget(BaseModel):
     recorded: int
 
 
+class ReplacementRoute(BaseModel):
+    stage: str
+    model: str
+
+
 class SessionDetail(SessionSummary):
     final: str | None
     steps: list[Checkpoint]
@@ -158,6 +171,8 @@ class SessionDetail(SessionSummary):
     preset_expired: bool = False
     converged_at_round: int | None = None
     execution: ExecutionDetails
+    execution_elapsed_seconds: int | None = None
+    replacement: ReplacementRoute | None = None
     resumable: bool = False
 
 
@@ -177,16 +192,35 @@ class ResumeInput(BaseModel):
     state_revision: int = Field(ge=0, le=2**63 - 1)
 
 
+class RerunDraftInput(ResumeInput):
+    stage: str = Field(min_length=1, max_length=96)
+
+
+class ReplacementInput(RerunDraftInput):
+    model: str = Field(min_length=1, max_length=256)
+    attempt_id: int = Field(ge=1, le=2**53 - 1)
+
+
+class RerunDraftSummary(BaseModel):
+    id: int
+    stage: str
+    execution_revision: int
+    state_revision: int
+    created_at: str
+
+
 class WorkflowPreviewInput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     preset: Literal["quick", "balanced", "deep", "technical", "local_only", "custom"]
     custom: dict | None = None
+    context: Literal[8192, 16384] | None = None
 
 
 class PresetSessionInput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    preset: Literal["local_only"]
+    preset: Literal["local_only", "quick"]
     task: str
+    context: Literal[8192, 16384] = 8192
 
 
 PositiveRevision = Annotated[int, Field(ge=1, le=2**63 - 1)]
@@ -345,15 +379,27 @@ def browser_codex(check_cancelled, *, model=CODEX_DEFAULT_MODEL, timeout=DEFAULT
 
 
 def local_budget_blocks_resume(session):
-    remaining = session["local_usage"]["remaining"]
-    if remaining is None:
-        return False
-    return remaining < minimum_local_calls_remaining(session["steps"], session["mode"] == "hybrid",
-                                                     session["workflow_version"])
+    try:
+        SessionStore.require_local_budget(session)
+    except LocalBudgetExhausted:
+        return True
+    return False
 
 
 def preset_expired(session):
-    return session["workflow_version"] == LOCAL_ONLY_PRESET_WORKFLOW and preset_seconds_remaining(session["created_at"]) <= 0
+    preset = workflow_preset(session["workflow_version"])
+    started_at = session.get("rerun_started_at") or session["created_at"]
+    return preset is not None and preset_seconds_remaining(started_at, preset=preset) <= 0
+
+
+def execution_elapsed_seconds(timing, *, running):
+    if timing["started_at"] is None or timing["last_event_at"] is None:
+        return None
+    started = datetime.fromisoformat(timing["started_at"]).replace(tzinfo=timezone.utc)
+    ended = (datetime.now(timezone.utc) if running
+             else datetime.fromisoformat(timing["last_event_at"]).replace(tzinfo=timezone.utc))
+    elapsed = (ended - started).total_seconds()
+    return int(elapsed) if elapsed >= 0 else None
 
 
 def can_resume(session, *, recovery_required, expired):
@@ -407,7 +453,7 @@ def create_app(database: Path = DATABASE, *, web_build: Path = WEB_BUILD, ollama
             return [
                 SessionSummary.model_validate({
                     **row, "template": workflow_template(row["workflow_version"]),
-                    "preset": "local_only" if row["workflow_version"] == LOCAL_ONLY_PRESET_WORKFLOW else None,
+                    "preset": workflow_preset(row["workflow_version"]),
                 })
                 for row in store.recent()
             ] if store is not None else []
@@ -425,13 +471,20 @@ def create_app(database: Path = DATABASE, *, web_build: Path = WEB_BUILD, ollama
         try:
             value = WorkflowPreviewInput.model_validate_json(body)
         except ValueError:
-            raise HTTPException(422, "Supply a supported preset and optional custom recipe.") from None
+            raise HTTPException(422, "Supply a supported preset, custom recipe or Local Only context.") from None
+        executable = value.preset in ("local_only", "quick")
         try:
-            plan = resolve_workflow_plan(value.preset, custom=value.custom)
+            if executable:
+                if value.custom is not None:
+                    raise ValueError("A built-in preset cannot include a custom recipe.")
+                plan = preset_plan(value.context or 8192, preset=value.preset)
+            else:
+                if value.context is not None:
+                    raise ValueError("Select an explicit context only for Local Only.")
+                plan = resolve_workflow_plan(value.preset, custom=value.custom)
         except ValueError as error:
             raise HTTPException(422, str(error)) from None
-        executable = value.preset == "local_only"
-        return {"plan": asdict(preset_plan() if executable else plan), "execution_available": executable}
+        return {"plan": asdict(plan), "execution_available": executable}
 
     async def start_run(response, task, model, context, *, workflow_version, hybrid=False, context_snapshot_id=None):
         try:
@@ -442,7 +495,7 @@ def create_app(database: Path = DATABASE, *, web_build: Path = WEB_BUILD, ollama
         except WorkloadBusy:
             raise HTTPException(409, "Another AI Council workload is running. Try again when it finishes.") from None
         except UnknownLocalModel as error:
-            message = str(error) if workflow_version == LOCAL_ONLY_PRESET_WORKFLOW else "Choose an installed local Ollama model."
+            message = str(error) if workflow_preset(workflow_version) else "Choose an installed local Ollama model."
             raise HTTPException(422, message) from None
         except ContextSelectionError as error:
             raise HTTPException(409, str(error)) from None
@@ -466,9 +519,12 @@ def create_app(database: Path = DATABASE, *, web_build: Path = WEB_BUILD, ollama
         try:
             value = PresetSessionInput.model_validate_json(body)
             validate_task(value.task)
+            preset_plan(value.context, preset=value.preset)
         except ValueError:
-            raise HTTPException(422, "Select Local Only and provide a task of 1–3,000 UTF-8 bytes.") from None
-        return await start_run(response, value.task, None, None, workflow_version=LOCAL_ONLY_PRESET_WORKFLOW)
+            raise HTTPException(422, "Select Quick or Local Only, a supported context and a task of 1–3,000 UTF-8 bytes.") from None
+        quick = value.preset == "quick"
+        return await start_run(response, value.task, None, value.context, hybrid=quick,
+                               workflow_version=QUICK_PRESET_WORKFLOW if quick else LOCAL_ONLY_PRESET_WORKFLOW)
 
     @app.post("/api/sessions/prepare", status_code=201)
     def prepare_registry(value: Annotated[PrepareInput, Depends(registry_body(PrepareInput))], response: Response):
@@ -571,10 +627,10 @@ def create_app(database: Path = DATABASE, *, web_build: Path = WEB_BUILD, ollama
         write_evidence(session_id, value, EvidenceRegistry.verify)
         return {"revision": value.revision}
 
-    @app.get("/api/sessions/{session_id}", response_model=SessionDetail)
-    def session_detail(session_id: SESSION_ID):
+    @app.get("/api/sessions/{session_id}", response_model=SessionDetail, dependencies=[Depends(require_local_stream)])
+    def session_detail(session_id: SESSION_ID, execution_revision: EXECUTION_REVISION | None = None):
         with read_history(database) as store:
-            session = store.get(session_id) if store is not None else None
+            session = store.get(session_id, execution_revision=execution_revision) if store is not None else None
             if session is None:
                 raise HTTPException(404, "Session not found.")
             running = session["status"] in {"running", "pausing"}
@@ -588,22 +644,177 @@ def create_app(database: Path = DATABASE, *, web_build: Path = WEB_BUILD, ollama
                         recovery_required = True
                 except (WorkloadBusy, OSError):
                     pass
-            expired = session["status"] != "complete" and preset_expired(session)
+            archived = session.get("archived_execution", False)
+            expired = not archived and session["status"] != "complete" and preset_expired(session)
             return SessionDetail.model_validate({
                 **session, "template": workflow_template(session["workflow_version"]), "live": live and not recovery_required,
-                "resumable": can_resume(session, recovery_required=recovery_required, expired=expired),
+                "resumable": not archived and can_resume(
+                    session, recovery_required=recovery_required, expired=expired,
+                ),
                 "recovery_required": recovery_required, "cloud_budget": session["cloud_usage"],
+                "execution_elapsed_seconds": execution_elapsed_seconds(
+                    session["execution_timing"], running=running and not recovery_required,
+                ),
                 "local_budget": session["local_usage"],
                 "local_budget_blocked": (not running or recovery_required) and local_budget_blocks_resume(session),
                 "approval_expired": session["status"] == "cancelled" and session["error"] == CloudApprovalExpired.reason,
                 "preset_expired": expired,
             })
 
+    @app.get("/api/sessions/{session_id}/rerun-preview", dependencies=[Depends(require_local_stream)])
+    def rerun_preview(session_id: SESSION_ID, stage: Annotated[str, Query(min_length=1, max_length=96)]):
+        with read_history(database) as store:
+            session = get_session(store, session_id)
+        if (
+            session["workflow_version"] != LOCAL_ONLY_PRESET_WORKFLOW
+            or session["mode"] != "local"
+            or session["status"] != "complete"
+        ):
+            raise HTTPException(409, "Rerun preview is available for completed Local Only sessions.")
+        try:
+            retained, invalidated = preset_rerun_impact(stage)
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from None
+        retained_steps = {step["stage"]: step for step in session["steps"] if step["stage"] in retained}
+        blocker = None
+        execution = session["execution"]
+        replacement = session.get("replacement")
+        if replacement is not None and replacement["stage"] in invalidated:
+            blocker = "This rerun would invalidate the approved replacement stage."
+        elif session["requirements_revision"] != (session["registry"] or {}).get("revision"):
+            blocker = "The approved requirements changed after this execution."
+        elif not execution["settings_pinned"] or execution["context"] is None or execution["timeout"] is None:
+            blocker = "The source execution lacks saved browser context and timeout settings."
+        elif any(
+            step["provider"] == "ollama" and not all(step.get(field) for field in (
+                "local_attempt_id", "prompt_sha256", "stage_definition_sha256",
+            )) for step in retained_steps.values()
+        ):
+            blocker = "A retained local stage lacks input and attempt provenance."
+        elif session["local_usage"]["remaining"] is None:
+            blocker = "This session lacks a pinned local call budget."
+        elif local_budget_blocks_resume({**session, "steps": [], "inherited_steps": retained_steps}):
+            blocker = "The remaining Ollama calls cannot cover the required rerun stages."
+        return {
+            "stage": stage,
+            "retained": retained,
+            "invalidated": invalidated,
+            "execution_available": blocker is None,
+            **({"execution_blocker": blocker} if blocker is not None else {}),
+        }
+
+    @app.get("/api/sessions/{session_id}/rerun-drafts", dependencies=[Depends(require_local_stream)])
+    def rerun_drafts(session_id: SESSION_ID) -> list[RerunDraftSummary]:
+        with read_history(database) as store:
+            get_session(store, session_id)
+            return [RerunDraftSummary.model_validate(draft) for draft in store.list_rerun_drafts(session_id)]
+
+    @app.post("/api/sessions/{session_id}/rerun-drafts")
+    async def save_rerun_draft(session_id: SESSION_ID, request: Request) -> RerunDraftSummary:
+        body = await browser_json_body(request)
+        try:
+            value = RerunDraftInput.model_validate_json(body)
+            preset_rerun_impact(value.stage)
+        except ValueError:
+            raise HTTPException(422, "Select a saved Local Only stage and provide the reviewed revisions.") from None
+
+        def save():
+            revisions = {
+                "expected_state_revision": value.state_revision,
+                "expected_execution_revision": value.execution_revision,
+            }
+            with read_history(database) as history:
+                session = get_session(history, session_id)
+                try:
+                    validate_rerun_draft_source(session, **revisions)
+                except ValueError as error:
+                    raise HTTPException(409, str(error)) from None
+            with write_registry(database) as store:
+                try:
+                    return store.save_rerun_draft(session_id, value.stage, **revisions)
+                except ValueError as error:
+                    raise HTTPException(409, str(error)) from None
+
+        return RerunDraftSummary.model_validate(await run_in_threadpool(save))
+
+    @app.post("/api/sessions/{session_id}/rerun-drafts/{draft_id}/start", status_code=202)
+    async def activate_rerun_draft(
+        session_id: SESSION_ID, draft_id: Annotated[int, PathParam(ge=2, le=2**63 - 1)],
+        request: Request, response: Response,
+    ) -> dict[str, str]:
+        body = await browser_json_body(request)
+        try:
+            value = ResumeInput.model_validate_json(body)
+        except ValueError:
+            raise HTTPException(422, "Supply the reviewed execution and state revisions.") from None
+        with read_history(database) as store:
+            session = get_session(store, session_id)
+            try:
+                validate_rerun_draft_source(
+                    session, expected_state_revision=value.state_revision,
+                    expected_execution_revision=value.execution_revision,
+                )
+            except ValueError as error:
+                raise HTTPException(409, str(error)) from None
+            if not any(draft["id"] == draft_id for draft in store.list_rerun_drafts(session_id)):
+                raise HTTPException(404, "Rerun draft not found.")
+        try:
+            await asyncio.wrap_future(local.activate_rerun(
+                session_id, draft_id, state_revision=value.state_revision, execution_revision=value.execution_revision,
+            ))
+        except WorkloadBusy:
+            raise HTTPException(409, "Another AI Council workload is running. Try again when it finishes.") from None
+        except ResumeConflict as error:
+            raise HTTPException(409, str(error)) from None
+        except UnknownLocalModel as error:
+            raise HTTPException(422, str(error)) from None
+        except ProviderError:
+            raise HTTPException(503, OLLAMA_UNAVAILABLE) from None
+        except (OSError, sqlite3.Error, ValueError, RuntimeError):
+            raise HTTPException(503, "The rerun could not be started. Check the local workspace.") from None
+        response.headers["Location"] = f"/api/sessions/{session_id}"
+        return {"id": session_id}
+
+    @app.get("/api/sessions/{session_id}/failed-agent-replacement", dependencies=[Depends(require_local_stream)])
+    def failed_agent_replacement_preview(session_id: SESSION_ID):
+        with read_history(database) as store:
+            get_session(store, session_id)
+            try:
+                return store.replacement_preview(session_id)
+            except ValueError as error:
+                raise HTTPException(409, str(error)) from None
+
+    @app.post("/api/sessions/{session_id}/failed-agent-replacement", status_code=202)
+    async def activate_failed_agent_replacement(
+        session_id: SESSION_ID, request: Request, response: Response,
+    ) -> dict[str, str]:
+        body = await browser_json_body(request)
+        try:
+            value = ReplacementInput.model_validate_json(body)
+        except ValueError:
+            raise HTTPException(422, "Select a replacement model and provide the reviewed failure and revisions.") from None
+        with read_history(database) as store:
+            get_session(store, session_id)
+        try:
+            await asyncio.wrap_future(local.activate_replacement(session_id, **value.model_dump()))
+        except WorkloadBusy:
+            raise HTTPException(409, "Another AI Council workload is running. Try again when it finishes.") from None
+        except ResumeConflict as error:
+            raise HTTPException(409, str(error)) from None
+        except UnknownLocalModel as error:
+            raise HTTPException(422, str(error)) from None
+        except ProviderError:
+            raise HTTPException(503, OLLAMA_UNAVAILABLE) from None
+        except (OSError, sqlite3.Error, ValueError, RuntimeError):
+            raise HTTPException(503, "The replacement could not be started. Check the local workspace.") from None
+        response.headers["Location"] = f"/api/sessions/{session_id}"
+        return {"id": session_id}
+
     @app.post("/api/sessions/{session_id}/pause", status_code=202)
-    def pause_session(session_id: SESSION_ID, request: Request) -> dict[str, str]:
+    def pause_session(session_id: SESSION_ID, request: Request, execution_revision: EXECUTION_REVISION = 1) -> dict[str, str]:
         require_browser_origin(request)
         try:
-            pausing = local.pause(session_id)
+            pausing = local.pause(session_id, execution_revision=execution_revision)
         except (OSError, sqlite3.Error, ValueError):
             raise HTTPException(503, "The pause request could not be saved.") from None
         if not pausing:
@@ -624,7 +835,8 @@ def create_app(database: Path = DATABASE, *, web_build: Path = WEB_BUILD, ollama
             if session["execution"]["context"] is None:
                 raise HTTPException(409, "This session has no saved browser execution settings.")
             if preset_expired(session):
-                raise HTTPException(409, PRESET_TIME_EXPIRED)
+                message = QUICK_TIME_EXPIRED if session["workflow_version"] == QUICK_PRESET_WORKFLOW else PRESET_TIME_EXPIRED
+                raise HTTPException(409, message)
         try:
             await asyncio.wrap_future(local.resume(
                 session_id, state_revision=value.state_revision, execution_revision=value.execution_revision,
@@ -652,20 +864,30 @@ def create_app(database: Path = DATABASE, *, web_build: Path = WEB_BUILD, ollama
         return preview
 
     @app.get("/api/sessions/{session_id}/export", dependencies=[Depends(require_local_stream)])
-    def export_session(session_id: SESSION_ID, format: Literal["markdown", "text", "json"] = "json"):
+    def export_session(
+        session_id: SESSION_ID, format: Literal["markdown", "text", "json"] = "json",
+        execution_revision: EXECUTION_REVISION | None = None,
+    ):
         with read_history(database) as store:
-            session = store.get(session_id, include_evidence=True) if store is not None else None
+            session = store.get(session_id, include_evidence=True, execution_revision=execution_revision) if store is not None else None
             if session is None:
                 raise HTTPException(404, "Session not found.")
             if session["status"] != "complete":
                 raise HTTPException(409, "Export is available for completed sessions.")
-            checkpoints = [Checkpoint.model_validate(step).model_dump() for step in session["steps"]]
+            checkpoints = [
+                Checkpoint.model_validate(step).model_dump(
+                    exclude={"inherited_from_revision"} if "inherited_from_revision" not in step else None,
+                )
+                for step in session["steps"]
+            ]
             body = render_export(build_export(session, checkpoints), format).encode("utf-8", errors="backslashreplace")
         extension, media_type = {
             "markdown": ("md", "text/markdown"), "text": ("txt", "text/plain"), "json": ("json", "application/json"),
         }[format]
+        exported_revision = session["execution"]["execution_revision"]
+        revision_suffix = f"-execution-{exported_revision}" if exported_revision > 1 else ""
         return Response(body, media_type=media_type, headers={
-            "Content-Disposition": f'attachment; filename="ai-council-{session_id}.{extension}"',
+            "Content-Disposition": f'attachment; filename="ai-council-{session_id}{revision_suffix}.{extension}"',
         })
 
     @app.post("/api/sessions/{session_id}/cloud-preview/{preview_id}/approve", status_code=202)
@@ -711,10 +933,10 @@ def create_app(database: Path = DATABASE, *, web_build: Path = WEB_BUILD, ollama
             return []
 
     @app.post("/api/sessions/{session_id}/cancel", status_code=202)
-    def cancel_session(session_id: SESSION_ID, request: Request) -> dict[str, str]:
+    def cancel_session(session_id: SESSION_ID, request: Request, execution_revision: EXECUTION_REVISION = 1) -> dict[str, str]:
         require_browser_origin(request)
         try:
-            cancelling = local.cancel(session_id)
+            cancelling = local.cancel(session_id, execution_revision=execution_revision)
         except (OSError, sqlite3.Error, ValueError, ProviderError):
             raise HTTPException(503, "The cancellation request could not be saved.") from None
         if not cancelling:

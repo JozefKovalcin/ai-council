@@ -450,12 +450,14 @@ def _codex_environment():
     return {key: value for key, value in os.environ.items() if key.upper() in allowed}
 
 
-def _execute_codex(args, prompt, *, cwd, env, timeout, launch_guard=None):
+def _execute_codex(args, prompt, *, cwd, env, timeout, launch_guard=None, request_deadline=None):
     # Regular temporary files keep subprocess I/O from blocking on a full pipe.
     # Poll their lengths while the child runs and bound what the parent reads.
     with TemporaryFile(dir=cwd) as source, TemporaryFile(dir=cwd) as output, TemporaryFile(dir=cwd) as diagnostics:
         source.write(prompt)
         source.seek(0)
+        if request_deadline is not None and monotonic() >= request_deadline:
+            raise ProviderError("Codex dispatch deadline expired.", code="provider_timeout", outcome="not_dispatched")
         try:
             spawn = partial(subprocess.Popen, args, stdin=source, stdout=output, stderr=diagnostics, cwd=cwd, env=env)
             process = spawn() if launch_guard is None else launch_guard(spawn)
@@ -464,6 +466,8 @@ def _execute_codex(args, prompt, *, cwd, env, timeout, launch_guard=None):
                 "Could not confirm the native Codex process launch.", code="provider_unavailable",
             ) from None
         deadline = monotonic() + timeout
+        if request_deadline is not None:
+            deadline = min(deadline, request_deadline)
         try:
             while process.poll() is None:
                 _check_codex_response_size(output, diagnostics)
@@ -474,6 +478,8 @@ def _execute_codex(args, prompt, *, cwd, env, timeout, launch_guard=None):
                     process.wait(timeout=min(remaining, 0.1))
                 except subprocess.TimeoutExpired:
                     pass
+            if request_deadline is not None and monotonic() >= request_deadline:
+                raise ProviderError("Codex exec exceeded its dispatch deadline.", code="provider_timeout")
             _check_codex_response_size(output, diagnostics)
             output.seek(0)
             diagnostics.seek(0)
@@ -510,6 +516,7 @@ class Codex:
         self.reasoning_effort = reasoning_effort
         self.check_cancelled = check_cancelled
         self.launch_guard = launch_guard
+        self.request_deadline = None
 
     @staticmethod
     def models() -> list[dict]:
@@ -523,10 +530,15 @@ class Codex:
         )
 
     def _preflight_command(self, command, env, directory):
+        timeout = min(10, self.timeout)
+        if self.request_deadline is not None:
+            timeout = min(timeout, self.request_deadline - monotonic())
+        if timeout <= 0:
+            raise ProviderError("Codex preflight deadline expired.", code="provider_timeout", outcome="not_dispatched")
         try:
             return subprocess.run(
                 [str(self.executable), *command], capture_output=True, stdin=subprocess.DEVNULL,
-                cwd=directory, env=env, timeout=min(10, self.timeout), check=False,
+                cwd=directory, env=env, timeout=timeout, check=False,
             )
         except subprocess.TimeoutExpired:
             raise ProviderError(
@@ -618,7 +630,7 @@ class Codex:
             if self.check_cancelled is not None:
                 self.check_cancelled()
             result = _execute_codex([*args, "-"], payload, cwd=directory, env=env, timeout=self.timeout,
-                                    launch_guard=self.launch_guard)
+                                    launch_guard=self.launch_guard, request_deadline=self.request_deadline)
         generation = _codex_result(result.stdout, result.stderr, result.returncode, self.model)
         if on_text is not None:
             on_text(generation.text)

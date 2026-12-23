@@ -11,7 +11,7 @@ from .local_model_schedule import local_model_session
 from .providers import CODEX_DEFAULT_MODEL, Codex, Ollama, ProviderError, find_codex
 from .requirements import PRIORITIES, REVIEW_STATUSES, extract_requirements, manual_requirements
 from .sessions import open_store
-from .workflow import LOCAL_ONLY_PRESET_WORKFLOW, TEMPLATE_WORKFLOWS, run_council, validate_task
+from .workflow import TEMPLATE_WORKFLOWS, run_council, validate_task, workflow_preset
 from .workload import WorkloadBusy, local_workload
 
 
@@ -237,8 +237,10 @@ def main(argv=None):
                 parser.error("--codex-exe requires --allow-cloud")
             with local_workload(), open_store() as store:
                 session = store.get(options.session_id)
-                if session is not None and session["workflow_version"] == LOCAL_ONLY_PRESET_WORKFLOW:
-                    raise ValueError("Resume the Local Only preset from Session History in the browser.")
+                preset = None if session is None else workflow_preset(session["workflow_version"])
+                if preset is not None:
+                    name = "Local Only" if preset == "local_only" else "Quick"
+                    raise ValueError(f"Resume the {name} preset from Session History in the browser.")
                 store.mark_interrupted()
                 with store.resume(options.session_id, allow_cloud=options.allow_cloud, context=options.context,
                                   timeout=options.timeout, record_defaults=True) as (saved, checkpoint):

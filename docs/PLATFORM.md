@@ -42,8 +42,9 @@ docker compose -f docker-compose.yml -f docker-compose.ollama.yml up -d --build
 | --- | --- | --- |
 | `ai_council_ttft_seconds` | Histogram | Time to First Token by `provider`, `model`, `source` |
 | `ai_council_tokens_per_second` / `ai_council_last_tokens_per_second` | Histogram / Gauge | Decode throughput by `provider` and `model` |
-| `ai_council_stage_duration_seconds` | Histogram | Latency per pipeline stage (`ollama_proposal` → `final_verification`) |
+| `ai_council_stage_duration_seconds` | Histogram | Latency per provider stage and model. Local Only review rounds share the same stage label, and system skips have no provider duration. |
 | `ai_council_guardrail_failures_total` / `ai_council_guardrail_failure_ratio` | Counter / Gauge | Failures by `model`, `stage`, and `guardrail` (`citation_verbatim`, `json_schema`, `duplicate_key`, etc.) |
+| `ai_council_review_citation_rejections_total` | Counter | Review claims excluded for unmatched citations, by stage, provider and model. These cases are separate from failed stages. |
 | `ai_council_stage_retries_total` | Counter | Local stage retry attempts (`ordinal > 1`) |
 | `ai_council_routing_calls_total` / `ai_council_local_routing_ratio` | Counter / Gauge | Local Ollama vs. Cloud Codex routing ratio |
 | `ai_council_tokens_total` / `ai_council_estimated_cost_usd_total` | Counter | Token counts and estimated USD cloud spend (`$0` local) |
@@ -59,7 +60,7 @@ Optional distributed tracing activates automatically when `OTEL_EXPORTER_OTLP_EN
 python evals/run_evals.py --json-out eval-report.json --markdown-out eval-summary.md
 ```
 
-Runs automatically on PRs via `.github/workflows/evals.yml` alongside Docker build, Compose validation, `kubectl kustomize`, `promtool`, and `tofu validate`.
+Runs automatically on PRs via `.github/workflows/evals.yml` alongside Docker build, Compose validation, `kubectl kustomize`, `promtool`, and `tofu validate`. The Local Only eval checks blind input, the SQLite call ledger, convergence and coverage. The Compose smoke also starts the preset through the web API and checks metrics for both proposal models.
 
 ## Kubernetes & OpenTofu IaC
 

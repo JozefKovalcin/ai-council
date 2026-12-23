@@ -422,6 +422,22 @@ class CodexTests(unittest.TestCase):
             self.assertNotIn("input", run.call_args.kwargs)
             execute.assert_not_called()
 
+    def test_cloud_deadline_after_preflight_prevents_exec(self):
+        codex = Codex(CODEX_PATH)
+        codex.request_deadline = 10
+        authentication = subprocess.CompletedProcess([], 0, b"Logged in using ChatGPT\n", b"")
+        with (
+            patch("ai_council.providers.monotonic", side_effect=[1, 2, 10]),
+            patch("ai_council.providers.subprocess.run", side_effect=[self.version, authentication]) as preflight,
+            patch("ai_council.providers.subprocess.Popen") as launch,
+            self.assertRaises(ProviderError) as expired,
+        ):
+            codex.generate("approved prompt")
+        self.assertEqual(preflight.call_count, 2)
+        self.assertEqual(expired.exception.code, "provider_timeout")
+        self.assertEqual(expired.exception.outcome, "not_dispatched")
+        launch.assert_not_called()
+
     def test_exec_transport_uses_stdin_and_bounds_output_and_time(self):
         with TemporaryDirectory(dir=Path.cwd()) as directory:
             def execute(script, timeout=5):

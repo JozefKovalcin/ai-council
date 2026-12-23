@@ -65,6 +65,19 @@ class RebuttalTests(unittest.TestCase):
         self.assertEqual([item["proposal_author"] for item in decisions], ["ollama", "codex"])
         self.assertEqual([item["decision"] for item in decisions], ["accept", "unresolved"])
 
+    def test_citation_downgrade_keeps_response_validation_strict(self):
+        finding = {**ITEM, "id": "F001"}
+        invalid_citation = {**RESPONSE, "quote": "Invented task excerpt"}
+        for responses in (
+            (), (invalid_citation, invalid_citation), ({**invalid_citation, "finding_id": "F002"},),
+            ({**invalid_citation, "decision": "verified"},), ({**invalid_citation, "quote": ""},),
+            ({**invalid_citation, "source": "none"},),
+        ):
+            with self.subTest(responses=responses), self.assertRaises(ProviderError):
+                parse_rebuttal(rebuttal(*responses), [finding], TASK, PROPOSAL, downgrade_invalid_citations=True)
+        with self.assertRaises(ProviderError):
+            parse_rebuttal(rebuttal(invalid_citation), [finding], TASK, PROPOSAL)
+
     def test_accepted_finding_reaches_revision_and_revised_proposal_reaches_synthesis(self):
         provider = FixtureModel(
             PROPOSAL, review(ITEM), rebuttal(RESPONSE), "Validate locally.", "final",
@@ -149,6 +162,9 @@ class RebuttalTests(unittest.TestCase):
                         raise KeyboardInterrupt
             with sqlite3.connect(db) as old:
                 old.executescript("""
+                    DROP TABLE archived_steps;
+                    DROP TABLE archived_executions;
+                    DROP TABLE rerun_drafts;
                     DROP TABLE local_attempts;
                     DROP TABLE session_contexts; DROP TABLE project_contexts;
                     DROP TABLE session_agent_catalog; DROP TABLE agent_catalog;

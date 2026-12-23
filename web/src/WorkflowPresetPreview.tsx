@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { executablePresetNames, type ExecutablePreset } from './history'
 
 const presets = [
   ['quick', 'Quick'],
@@ -39,14 +40,17 @@ type Preview =
   | { status: 'error'; message: string }
   | { status: 'ready'; plan: Plan; executable: boolean }
 
+type PresetContext = 8192 | 16384
+
 type Props = {
   taskLimit: number
   submitting: boolean
-  onStart: (task: string) => Promise<string | undefined>
+  onStart: (preset: ExecutablePreset, task: string, context: PresetContext) => Promise<string | undefined>
 }
 
 export function WorkflowPresetPreview({ taskLimit, submitting, onStart }: Props) {
   const [preset, setPreset] = useState('balanced')
+  const [context, setContext] = useState<PresetContext>(8192)
   const [preview, setPreview] = useState<Preview>({ status: 'idle' })
   const pending = useRef<AbortController | null>(null)
 
@@ -61,7 +65,7 @@ export function WorkflowPresetPreview({ taskLimit, submitting, onStart }: Props)
       const response = await fetch('/api/workflow-plans/preview', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ preset }),
+        body: JSON.stringify(preset === 'local_only' ? { preset, context } : { preset }),
         signal: request.signal,
       })
       if (!response.ok) throw new Error('Workflow preview failed')
@@ -91,6 +95,15 @@ export function WorkflowPresetPreview({ taskLimit, submitting, onStart }: Props)
             {presets.map(([value, name]) => <option key={value} value={value}>{name}</option>)}
           </select>
         </label>
+        {preset === 'local_only' && <label>Local Only context
+          <select value={context} disabled={loading || submitting} onChange={(event) => {
+            setContext(event.currentTarget.value === '16384' ? 16384 : 8192)
+            setPreview({ status: 'idle' })
+          }}>
+            <option value={8192}>8,192 tokens</option>
+            <option value={16384}>16,384 tokens</option>
+          </select>
+        </label>}
         <button type="button" className="button quiet" disabled={loading || submitting} onClick={() => void loadPreview()}>
           Preview preset
         </button>
@@ -99,15 +112,18 @@ export function WorkflowPresetPreview({ taskLimit, submitting, onStart }: Props)
       {preview.status === 'error' && <p className="message" role="alert">{preview.message}</p>}
       {preview.status === 'ready' && <>
         <PlanDetails plan={preview.plan} />
-        {preview.executable
-          ? <StartPreset taskLimit={taskLimit} submitting={submitting} onStart={onStart} />
+        {preview.executable && (preset === 'local_only' || preset === 'quick')
+          ? <StartPreset taskLimit={taskLimit} submitting={submitting} onStart={onStart}
+              preset={preset} context={preset === 'quick' ? 8192 : context} />
           : <p className="message">This preset is available for preview.</p>}
       </>}
     </details>
   )
 }
 
-function StartPreset({ taskLimit, submitting, onStart }: Props) {
+function StartPreset({ taskLimit, submitting, onStart, context, preset }: Props & {
+  context: PresetContext; preset: ExecutablePreset
+}) {
   const [task, setTask] = useState('')
   const [error, setError] = useState('')
   const bytes = new TextEncoder().encode(task).length
@@ -118,7 +134,7 @@ function StartPreset({ taskLimit, submitting, onStart }: Props) {
       event.preventDefault()
       if (!valid || submitting) return
       setError('')
-      void onStart(task).then((message) => setError(message ?? ''))
+      void onStart(preset, task, context).then((message) => setError(message ?? ''))
     }}>
       <fieldset disabled={submitting}>
         <label htmlFor="preset-task">Preset task</label>
@@ -128,9 +144,10 @@ function StartPreset({ taskLimit, submitting, onStart }: Props) {
         <p className="form-note" id="preset-task-size">
           {bytes.toLocaleString()} / {taskLimit.toLocaleString()} UTF-8 bytes
         </p>
+        {preset === 'quick' && <p className="form-note">Review and approve the synthesis payload before Codex receives it.</p>}
         {error && <p className="coverage-note stale" role="alert">{error}</p>}
         <button type="submit" className="button" disabled={!valid || submitting}>
-          {submitting ? 'Starting…' : 'Start Local Only preset'}
+          {submitting ? 'Starting…' : `Start ${executablePresetNames[preset]} preset`}
         </button>
       </fieldset>
     </form>

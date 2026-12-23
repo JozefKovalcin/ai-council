@@ -177,6 +177,11 @@ summary { cursor: pointer; padding: .5rem 0; }
 .preset-stages { list-style: decimal; padding-inline-start: 1.75rem; margin-top: .55rem; }
 .preset-stages li { padding: .5rem 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
 .preset-stages span { display: block; }
+.rerun-preview { margin-top: 1rem; }
+.rerun-preview summary { cursor: pointer; font-weight: 650; }
+.rerun-results { margin-top: .8rem; }
+.rerun-results ul { list-style: disc; padding-inline-start: 1.25rem; margin-top: .35rem; }
+.rerun-preview > .button { margin-top: .75rem; }
 
 @media (max-width: 720px) {
   .workspace { grid-template-columns: minmax(0, 1fr); }

@@ -1,6 +1,4 @@
-import json
-
-from .findings import _unique_keys
+from .findings import _parse_dialogue_json
 from .providers import ProviderError
 
 
@@ -27,13 +25,10 @@ REBUTTAL_SCHEMA = {
 }
 
 
-def parse_rebuttal(raw, findings, task, proposal, *, hybrid=False):
+def parse_rebuttal(raw, findings, task, proposal, *, hybrid=False, downgrade_invalid_citations=False):
     expected = {item["id"] for item in findings if item["source"] != "codex_proposal"}
     sources = {"task": task, "ollama_proposal": proposal}
-    try:
-        body = json.loads(raw, object_pairs_hook=_unique_keys)
-    except (ValueError, RecursionError):
-        raise ProviderError("The proposer returned invalid rebuttal JSON.") from None
+    body = _parse_dialogue_json(raw, "The proposer returned invalid rebuttal JSON.")
     if not isinstance(body, dict) or set(body) != {"responses"} or not isinstance(body["responses"], list):
         raise ProviderError("The proposer returned an invalid rebuttal report.")
     responses = {}
@@ -57,7 +52,12 @@ def parse_rebuttal(raw, findings, task, proposal, *, hybrid=False):
             if quote:
                 raise ProviderError("A rebuttal quote needs a source.")
         elif not quote.strip() or quote not in sources[item["source"]]:
-            raise ProviderError("A rebuttal quote does not match the selected source.")
+            if not downgrade_invalid_citations or not quote.strip():
+                raise ProviderError("A rebuttal quote does not match the selected source.")
+            item = {
+                **item, "decision": "unresolved", "source": "none", "quote": "",
+                "reason": "The rebuttal quote did not match the selected source.",
+            }
         responses[finding_id] = {**item, "proposal_author": "ollama", "responded_by": "ollama"}
     if set(responses) != expected:
         raise ProviderError("The proposer must respond exactly once to every assigned finding.")

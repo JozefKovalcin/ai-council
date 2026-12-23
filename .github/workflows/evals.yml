@@ -150,12 +150,31 @@ jobs:
           assert s2["status"] == "failed", f"Expected session 2 failed, got: {s2}"
           print("OK: mock-guardrail-fail:demo rejected by citation guardrail")
 
+          st, created = post_json(
+              f"{origin}/api/sessions/preset",
+              {"task": "Design a deterministic CSV validator that preserves source files read-only.",
+               "preset": "local_only"},
+              origin,
+          )
+          assert st == 202, f"Local Only start failed: {st}"
+          preset = poll_session_terminal(created["id"])
+          assert preset["status"] == "complete", f"Local Only finished as {preset['status']}"
+          assert preset["preset"] == "local_only" and len(preset["steps"]) == 10
+          assert preset["cloud_budget"] is None
+          assert preset["local_budget"]["charged"] == 8
+          assert preset["converged_at_round"] == 2
+          assert preset["final_verification"]["status"] == "covered"
+          print("OK: Local Only completed with both Ollama models and eight local calls")
+
           st, metrics = get("http://127.0.0.1:8765/metrics")
           assert st == 200
           for expected in (
               "ai_council_ttft_seconds_count",
               "ai_council_tokens_per_second_count",
               "ai_council_stage_duration_seconds_count",
+              'stage="independent_proposals",provider="ollama",model="gemma4:12b"',
+              'stage="independent_proposals",provider="ollama",model="gpt-oss:20b"',
+              'route="/api/sessions/preset"',
               'guardrail="citation_verbatim"',
               "ai_council_local_routing_ratio",
               "ai_council_tokens_total",

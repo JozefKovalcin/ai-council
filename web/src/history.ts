@@ -1,5 +1,8 @@
 import { useEffect, useState } from 'react'
 
+export const executablePresetNames = { local_only: 'Local Only', quick: 'Quick' } as const
+export type ExecutablePreset = keyof typeof executablePresetNames
+
 export type Session = {
   id: string
   task: string
@@ -9,7 +12,7 @@ export type Session = {
   codex_model: string | null
   created_at: string
   template: 'master_prompt' | 'problem_solving'
-  preset: 'local_only' | null
+  preset: ExecutablePreset | null
 }
 
 export type Checkpoint = {
@@ -23,6 +26,7 @@ export type Checkpoint = {
   agent_slot: string | null
   round: number | null
   skip_reason: string | null
+  inherited_from_revision: number | null
 }
 
 type Assessment = {
@@ -79,6 +83,8 @@ export type SessionDetail = Session & {
   preset_expired: boolean
   converged_at_round: number | null
   execution: { execution_revision: number; state_revision: number; context: number | null; timeout: number | null }
+  execution_elapsed_seconds: number | null
+  replacement: { stage: string; model: string } | null
   resumable: boolean
 }
 
@@ -119,6 +125,7 @@ export function useHistoryRequest<T>(url: string | null, revision: number, follo
 }
 
 function routeFromHash() {
+  if (window.location.hash === '#dashboard') return 'dashboard'
   if (window.location.hash === '#new') return 'new'
   if (window.location.hash === '#agents') return 'agents'
   if (window.location.hash === '#models') return 'models'

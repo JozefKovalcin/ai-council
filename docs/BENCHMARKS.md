@@ -194,4 +194,88 @@ python -m ai_council quality-benchmark --model gemma4:12b --context 8192 --local
 python -m ai_council quality-benchmark --model gemma4:12b --context 16384 --locale sk --fixture long-context --distractor-rows 188 --warm --timeout 100
 ```
 
-The near-capacity pilot is pending. The planned calibration uses bounded, one-token Ollama generation probes on the exact rendered synthetic prompt and records `prompt_eval_count`. After calibration it unloads the model, runs the same prompt with output headroom, and uses matching timestamped hardware samples for cold and warm trials. The benchmark path is separate from application dispatch. The v0.40.21 source documents [request handling](https://github.com/ollama/ollama/blob/v0.40.21/server/routes.go#L707-L733) and [runner context enforcement](https://github.com/ollama/ollama/blob/v0.40.21/llm/llama_server.go#L289-L347).
+### Gemma near-capacity pilot at 8192
+
+The December 21 pilot used the Slovak `long-context` fixture with 232 archive rows and Gemma 4 12B Q4_K_M on Ollama 0.40.21. A one-token calibration request measured 7196 input tokens. After unload, the cold run and identical warm replay reported the same 7196 tokens at context 8192, filling 87.8% with 996 tokens left and a 512-token generation cap. The requests used the exact 16657-byte prompt with truncation and context shifting disabled. The runner logged zero truncation. The fixture-only runner leaves the application's prompt byte limit intact. The tagged Ollama source describes [request handling](https://github.com/ollama/ollama/blob/v0.40.21/server/routes.go#L707-L733) and [runner context enforcement](https://github.com/ollama/ollama/blob/v0.40.21/llm/llama_server.go#L289-L347).
+
+| Trial | Input tokens | Cached input tokens | Output tokens | Wall s | Strict pass |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Cold | 7196 | 0 | 61 | 12.078 | No |
+| Warm | 7196 | 7195 | 61 | 0.554 | No |
+
+Ollama reported GPU placement and 1454553168 resident VRAM bytes after each generation. Windows CIM and performance counters were unavailable, so the hardware sample report is empty. Peak dedicated VRAM, system RAM and GPU utilization remain unknown. The pilot used zero Codex calls, unloaded the model and stopped its temporary Ollama daemon. These observations leave the memory-aware fallback threshold open.
+
+The local reports are in `.council-local/t12-near-capacity-20261221-211619`. The follow-up below adds a RAM sampler, an 8K repeat and a 16K pair.
+
+### Gemma 16K pilot and 8K repeat with system RAM
+
+The next sequential batch used the same Slovak fixture, model digest and Ollama version. Native Windows `GlobalMemoryStatusEx` sampled system-wide physical RAM used approximately every 250 ms inside each generation window. Both contexts completed without truncation. All four responses failed strict scoring. No cloud requests were made.
+
+| Context | Archive rows | Prompt bytes | Input tokens | State | Cached tokens | Wall s | RAM samples | Peak sampled RAM GiB | Ollama GPU residency bytes |
+| ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 8192 | 232 | 16657 | 7196 | Cold | 0 | 12.011 | 47 | 22.43 | 1454553168 |
+| 8192 | 232 | 16657 | 7196 | Warm | 7195 | 0.514 | 2 | 22.73 | 1454553168 |
+| 16384 | 473 | 33286 | 14426 | Cold | 0 | 14.983 | 59 | 22.05 | 1471330384 |
+| 16384 | 473 | 33286 | 14426 | Warm | 14425 | 0.528 | 3 | 22.37 | 1471330384 |
+
+Ollama reported GPU placement throughout. The residency bytes are post-generation snapshots. Peak dedicated adapter VRAM and GPU utilization remain unmeasured. RAM samples include other processes, and the shorter warm windows provide fewer observations. This evidence does not set a fallback threshold.
+
+Reports are in `.council-local/t12-near-capacity-8k-20261221-212059` and `.council-local/t12-near-capacity-16k-20261221-212004`. Repeat with `& scripts/measure-near-capacity.ps1 -RunDirectory .council-local/t12-gemma-repeat -Context 16384` using a fresh directory. Set `-Context 8192` for the 8K fixture. Each run unloads the model and stops its temporary daemon.
+
+### GPT-OSS 20B near-capacity at 8192 and 16384
+
+The MXFP4 model with digest beginning `f38aa0c53da5` used 268 Slovak archive rows and a 19141-byte prompt after two calibration probes. The exact prompt occupied 6989 input tokens (85.3% of context). Both scored trials completed without truncation and failed strict scoring. Ollama reported GPU placement and 12743805500 resident VRAM bytes after each generation.
+
+The 16K run used 550 archive rows and a 38599-byte prompt after two calibration probes. It measured 14039 input tokens (85.7%). Both scored trials completed without truncation and passed strict scoring. Ollama recorded GPU placement with 12752194108 resident VRAM bytes after generation.
+
+| Context | State | Cached tokens | Output tokens | Wall s | RAM samples | Peak sampled RAM GiB | Strict pass |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 8192 | Cold | 0 | 90 | 13.430 | 53 | 26.31 | No |
+| 8192 | Warm | 6988 | 89 | 0.745 | 3 | 25.53 | No |
+| 16384 | Cold | 0 | 75 | 14.845 | 59 | 26.54 | Yes |
+| 16384 | Warm | 14038 | 75 | 0.706 | 3 | 25.63 | Yes |
+
+Each context has one cold/warm pair and uses a different input length. The results describe these fixtures and leave broader quality ranking open. The residency values and system-wide RAM samples use the Gemma batch methodology. Dedicated adapter VRAM peaks remain unknown. Reports are in `.council-local/t12-near-capacity-gpt-oss-8k-20261221-212250` and `.council-local/t12-near-capacity-gpt-oss-16k-20261221-212641`.
+
+The 16K run used the tracked Windows entry point. Choose a new report directory for each run. The runner requires local Ollama 0.40.21 and the selected model already installed.
+
+```powershell
+& scripts/measure-near-capacity.ps1 -RunDirectory .council-local/t12-gpt-oss-repeat -Context 16384 -Model gpt-oss:20b
+```
+
+### Dedicated adapter samples at 16384
+
+Two independent GPT-OSS runs and one Gemma run each calibrated the same Slovak fixture, unloaded after calibration, then ran a cold and a warm generation. All six generations stopped normally with Ollama reporting GPU residency. GPT-OSS used 14039 input tokens and passed all four strict checks. Gemma used 14426 input tokens and failed both strict checks.
+
+| Model | Run | Idle dedicated GiB | Cold samples | Cold peak dedicated GiB | Cold peak system RAM GiB | Warm peak system RAM GiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| GPT-OSS 20B | 1 | 1.40 | 16 | 14.08 | 23.85 | 23.07 |
+| GPT-OSS 20B | 2 | 1.38 | 15 | 14.06 | 23.49 | 22.97 |
+| Gemma 4 12B | 1 | 1.42–1.57 | 15 | 10.79 | 19.40 | 19.70 |
+
+The Windows `GPU Adapter Memory\Dedicated Usage` samples identified `luid_0x00000000_0x0001271d_phys_0` as the sole adapter with a substantial increase during each cold generation. The increase above the maximum of three idle samples was 12.68 GiB in both GPT-OSS runs and 9.23 GiB in the Gemma run. These adapter-wide measurements include the desktop and other processes. The captures do not map the LUID to a physical device name or provide per-process accounting. The sampler took readings about 1.14 seconds apart. All three warm windows lasted 0.70–0.77 seconds and contained zero readings, so warm and overall dedicated VRAM peaks remain unmeasured.
+
+The engine's post-generation resident VRAM was 12,752,204,594 bytes for GPT-OSS and 1,471,330,384 bytes for Gemma. Those values have a different scope from the Windows adapter peaks. The measurements cover one host, one context and two models. Memory-aware fallback remains open.
+
+Use a new report directory and run one model at a time. On this host the GPU counter required a shell outside the managed sandbox. The command writes the raw Windows samples to `hardware-samples.json` and the joined trial results to `pilot.json`.
+
+```powershell
+& scripts/measure-near-capacity.ps1 -RunDirectory .council-local/t12-gpt-oss-vram-repeat -Context 16384 -Model gpt-oss:20b -SampleDedicatedVram
+```
+
+Use `-Model gemma4:12b` to reproduce the Gemma trial. The local reports are `.council-local/t12-gpt-oss-16k-vram-20261223-145225`, `.council-local/t12-gpt-oss-20b-16k-vram-20261223-145445` and `.council-local/t12-gemma4-12b-16k-vram-20261223-145610`.
+
+### Subsecond dedicated adapter sampling
+
+The same command now reuses a Windows PDH query and samples approximately every 100 ms. It timestamps reads against the same UTC clock as the generation windows. Both 16K pairs completed on Ollama 0.40.21 with GPU residency. GPT-OSS passed both strict checks, while Gemma missed both.
+
+| Model | Idle dedicated GiB | Cold duration | Cold samples | Cold peak GiB | Warm duration | Warm samples | Warm peak GiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Gemma 4 12B | 1.73 | 16.616 s | 166 | 11.24 | 0.682 s | 7 | 11.18 |
+| GPT-OSS 20B | 1.83 | 17.307 s | 172 | 14.51 | 0.755 s | 8 | 14.51 |
+
+These are observed adapter-wide maxima for one cold/warm pair per model with the faster sampler. Query cadence does not establish how often the driver updates its counters. Additional repeats and measurements under a representative desktop load are needed before selecting a runtime admission or fallback threshold. The raw counters could be read from the host shell. When counter access fails, the benchmark records dedicated VRAM as unavailable.
+
+The two reports and raw samples are under `C:/Users/jozef/Documents/Codex/2026-12-23/nad/work/AI-Council/.council-local` in `t12-pdh-utc-gemma-16k-20261223-195825` and `t12-pdh-utc-gpt-oss-16k-20261223-195927`.
+
+A GPT-OSS 20B pair at the default 8K context recorded 15.59 GiB cold and 15.44 GiB warm, with 158 and 12 samples. The idle reading was 3.13 GiB, compared with 1.83 GiB in the 16K run. Relative to the respective idle readings, observed peaks rose by 12.46 GiB at 8K and 12.68 GiB at 16K. Both 8K strict checks passed. The report is in `t12-pdh-utc-gpt-oss-8k-20261223-200855` under the same directory. Repeat 8K with a comparable idle baseline before comparing context sizes.

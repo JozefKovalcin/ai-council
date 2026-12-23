@@ -66,7 +66,7 @@ class FindingsTests(unittest.TestCase):
             '{"findings":[' + raw + '],"findings":[]}',
             '{"findings":[' + raw[:-1] + ',"severity":"minor"}]}',
         ):
-            with self.subTest(duplicated=duplicated), self.assertRaisesRegex(ProviderError, "invalid JSON"):
+            with self.subTest(duplicated=duplicated), self.assertRaisesRegex(ProviderError, "duplicate JSON key"):
                 parse_review(duplicated, self.inputs)
 
     def test_review_is_persisted_and_used_in_synthesis(self):

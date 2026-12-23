@@ -15,7 +15,9 @@ REBUTTAL_WORKFLOW = 2
 LATEST_WORKFLOW = 3
 PROBLEM_SOLVING_WORKFLOW = 4
 LOCAL_ONLY_PRESET_WORKFLOW = 5
+QUICK_PRESET_WORKFLOW = 6
 TEMPLATE_WORKFLOWS = {"master_prompt": LATEST_WORKFLOW, "problem_solving": PROBLEM_SOLVING_WORKFLOW}
+_WORKFLOW_PRESETS = {LOCAL_ONLY_PRESET_WORKFLOW: "local_only", QUICK_PRESET_WORKFLOW: "quick"}
 _REVISION_STAGES = ("rebuttal", "revision")
 CLOUD_STAGES = ("codex_proposal", "synthesis")
 _PROPOSAL_INSTRUCTIONS = (
@@ -31,42 +33,72 @@ _PROBLEM_PROPOSAL = (
 
 
 def has_final_verification(workflow_version):
-    return workflow_version in (LATEST_WORKFLOW, PROBLEM_SOLVING_WORKFLOW, LOCAL_ONLY_PRESET_WORKFLOW)
+    return workflow_version in (LATEST_WORKFLOW, PROBLEM_SOLVING_WORKFLOW, *_WORKFLOW_PRESETS)
 
 
 def workflow_template(workflow_version):
     return "problem_solving" if workflow_version == PROBLEM_SOLVING_WORKFLOW else "master_prompt"
 
 
+def workflow_preset(workflow_version):
+    return _WORKFLOW_PRESETS.get(workflow_version)
+
+
 def stage_order(hybrid, workflow_version=LEGACY_WORKFLOW):
-    if workflow_version == LOCAL_ONLY_PRESET_WORKFLOW:
+    preset = workflow_preset(workflow_version)
+    if preset is not None:
         from .preset_run import preset_stage_key, preset_steps
 
-        if hybrid:
+        if preset == "local_only" and hybrid:
             raise ValueError("The Local Only preset cannot use Codex.")
-        return tuple(preset_stage_key(stage) for stage in preset_steps())
+        if preset == "quick" and not hybrid:
+            raise ValueError("The Quick preset requires its reviewed Codex synthesis stage.")
+        return tuple(preset_stage_key(stage) for stage in preset_steps(preset=preset))
     if workflow_version not in (LEGACY_WORKFLOW, REBUTTAL_WORKFLOW) and not has_final_verification(workflow_version):
         raise ValueError("Unsupported council workflow version.")
-    proposals = ("ollama_proposal", "codex_proposal") if hybrid else ("ollama_proposal",)
+    proposals = ("ollama_proposal",)
+    if "codex_proposal" in cloud_stage_order(hybrid, workflow_version):
+        proposals += ("codex_proposal",)
     revisions = _REVISION_STAGES if workflow_version >= REBUTTAL_WORKFLOW else ()
     verification = ("final_verification",) if has_final_verification(workflow_version) else ()
     return (*proposals, "cross_examination", *revisions, "synthesis", *verification)
 
 
-def pending_cloud_stages(hybrid, completed):
-    return tuple(stage for stage in CLOUD_STAGES if stage not in completed) if hybrid else ()
+def cloud_stage_order(hybrid, workflow_version):
+    """Return the permitted Codex stages in approval and ledger order."""
+    if not hybrid:
+        return ()
+    if workflow_version in (LEGACY_WORKFLOW, REBUTTAL_WORKFLOW, LATEST_WORKFLOW, PROBLEM_SOLVING_WORKFLOW):
+        return CLOUD_STAGES
+    if workflow_version == QUICK_PRESET_WORKFLOW:
+        return ("synthesis",)
+    raise ValueError("This council workflow version does not support hybrid execution.")
+
+
+def pending_cloud_stages(hybrid, completed, workflow_version=LEGACY_WORKFLOW):
+    return tuple(stage for stage in cloud_stage_order(hybrid, workflow_version) if stage not in completed)
+
+
+def cloud_prompt(prompt):
+    """Keep control characters visible in both the preview and outgoing JSON."""
+    return "".join(
+        json.dumps(character)[1:-1] if unicodedata.category(character) in {"Cc", "Cf", "Zl", "Zp"}
+        else character for character in prompt
+    )
 
 
 def local_generation_stages(hybrid, workflow_version, *, include_optional=True):
     order = stage_order(hybrid, workflow_version)
-    if workflow_version == LOCAL_ONLY_PRESET_WORKFLOW and not include_optional:
+    preset = workflow_preset(workflow_version)
+    excluded = set(cloud_stage_order(hybrid, workflow_version))
+    if preset is not None and not include_optional:
         from .preset_run import preset_stage_key, preset_steps
 
         return tuple(
-            preset_stage_key(stage) for stage in preset_steps()
+            preset_stage_key(stage) for stage in preset_steps(preset=preset)
             if stage.node not in _REVISION_STAGES and (stage.round is None or stage.round == 1)
+            and preset_stage_key(stage) not in excluded
         )
-    excluded = set(CLOUD_STAGES) if hybrid else set()
     if not include_optional:
         excluded.update(_REVISION_STAGES)
     return tuple(stage for stage in order if stage not in excluded)
@@ -90,13 +122,14 @@ def minimum_local_calls_remaining(steps, hybrid, workflow_version):
 
 def completed_stages(checkpoints, hybrid, workflow_version=LEGACY_WORKFLOW, *, complete=False):
     order = stage_order(hybrid, workflow_version)
+    cloud_stages = cloud_stage_order(hybrid, workflow_version)
     correct_length = len(checkpoints) == len(order) if complete else len(checkpoints) < len(order)
     if not correct_length:
         raise ValueError("The workflow checkpoint sequence is already complete or invalid.")
     for stage, checkpoint in zip(order, checkpoints):
-        providers = ("codex",) if hybrid and stage in CLOUD_STAGES else ("ollama",)
+        providers = ("codex",) if stage in cloud_stages else ("ollama",)
         if stage in _REVISION_STAGES or (
-            workflow_version == LOCAL_ONLY_PRESET_WORKFLOW
+            workflow_preset(workflow_version) is not None
             and stage.partition(":")[0] in ("cross_examination", *_REVISION_STAGES)
         ):
             providers += ("system",)
@@ -153,8 +186,8 @@ def run_council(task, local, cloud=None, preview_cloud=None, *, checkpoint=None,
                 completed_steps=(), before_cloud=None, before_local=None, workflow_version=LEGACY_WORKFLOW, hybrid=None,
                 on_stage=None, on_text=None, project_context=None, check_local_budget=None):
     validate_task(task)
-    if workflow_version == LOCAL_ONLY_PRESET_WORKFLOW:
-        raise ValueError("The Local Only preset requires the preset runner.")
+    if workflow_preset(workflow_version) is not None:
+        raise ValueError("This workflow preset requires the preset runner.")
     hybrid = cloud is not None if hybrid is None else hybrid
     if project_context is not None and hybrid and project_context["scope"] != "cloud_allowed":
         raise ValueError("Local-only project context cannot enter a hybrid workflow.")
@@ -164,30 +197,28 @@ def run_council(task, local, cloud=None, preview_cloud=None, *, checkpoint=None,
         if check_local_budget is None:
             check_local_budget = checkpoint.check_local_budget
     saved = completed_stages(completed_steps, hybrid, workflow_version)
-    if pending_cloud_stages(hybrid, saved):
+    if pending_cloud_stages(hybrid, saved, workflow_version):
         if cloud is None or preview_cloud is None:
             raise ValueError("Pending hybrid stages require a cloud provider and payload preview.")
         if (completed_steps or checkpoint is not None) and before_cloud is None:
             raise ValueError("Persisted hybrid runs require a cloud attempt ledger.")
     steps = list(completed_steps)
+    cloud_stages = cloud_stage_order(hybrid, workflow_version)
     intake = _intake(task, requirements)
     context_items = project_context["items"] if project_context is not None else None
 
-    def run(stage, instructions, inputs, use_cloud=False, *, schema=None, validate=None, skip_text=None):
+    def run(stage, instructions, inputs, *, schema=None, validate=None, skip_text=None):
         if stage in saved:
             return saved[stage]
         if on_stage is not None:
             on_stage(stage)
         prompt = _stage_prompt(instructions, inputs, requirements is not None, context_items)
+        use_cloud = stage in cloud_stages
         local_attempt_id = None
         if use_cloud:
             if check_local_budget is not None:
                 check_local_budget()
-            # Keep controls visible in both the preview and the actual outgoing JSON.
-            prompt = "".join(
-                json.dumps(character)[1:-1] if unicodedata.category(character) in {"Cc", "Cf", "Zl", "Zp"}
-                else character for character in prompt
-            )
+            prompt = cloud_prompt(prompt)
             preview_cloud(prompt)
             if before_cloud is not None:
                 before_cloud(stage)
@@ -229,8 +260,8 @@ def run_council(task, local, cloud=None, preview_cloud=None, *, checkpoint=None,
         **intake,
         "ollama_proposal": run("ollama_proposal", proposal_instructions, intake)["text"],
     }
-    if hybrid:
-        proposals["codex_proposal"] = run("codex_proposal", proposal_instructions, intake, True)["text"]
+    if "codex_proposal" in cloud_stages:
+        proposals["codex_proposal"] = run("codex_proposal", proposal_instructions, intake)["text"]
     review = run(
         "cross_examination",
         "Review the draft proposals against the task. Identify requirement gaps, contradictions, assumptions, "
@@ -306,7 +337,6 @@ def run_council(task, local, cloud=None, preview_cloud=None, *, checkpoint=None,
         "When given a revised proposal, use it as the candidate and distinguish it from original proposal citations. "
         "State unresolved assumptions and include concrete acceptance checks with requirement IDs when available.",
         synthesis_input,
-        hybrid,
     )
     if has_final_verification(workflow_version):
         verification_subject = "synthesized answer" if problem_solving else "synthesized prompt"

@@ -14,10 +14,13 @@ def build_export(session, checkpoints):
     rebuttals = session.get("rebuttals", [])
     findings = session.get("findings", [])
     answered_ids = {entry["finding_id"] for entry in rebuttals}
+    execution_revision = session.get("execution", {}).get("execution_revision", 1)
     return {
         **{field: session[field] for field in _SESSION_FIELDS},
         "template": workflow_template(session["workflow_version"]),
         **({"preset": session["preset"]} if "preset" in session else {}),
+        **({"execution_revision": execution_revision} if execution_revision > 1 else {}),
+        **({"replacement": session["replacement"]} if session.get("replacement") else {}),
         "steps": checkpoints,
         "findings": findings,
         "rebuttals": rebuttals,
@@ -58,6 +61,8 @@ def render_export(data, format):
         return _json(data) + "\n"
     info = {"template": data["template"],
             **({"preset": data["preset"]} if "preset" in data else {}),
+            **({"execution_revision": data["execution_revision"]} if "execution_revision" in data else {}),
+            **({"replacement": data["replacement"]} if "replacement" in data else {}),
             **{field: data[field] for field in _SESSION_FIELDS if field not in ("task", "final", "requirement_history")}}
     sections = [
         ("Final answer" if data["template"] == "problem_solving" else "Final prompt", data["final"]),

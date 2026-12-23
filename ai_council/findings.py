@@ -30,21 +30,32 @@ REVIEW_SCHEMA = {
 }
 
 
+class _DuplicateKey(ValueError):
+    pass
+
+
 def _unique_keys(pairs):
     value = {}
     for key, item in pairs:
         if key in value:
-            raise ValueError("Duplicate JSON key.")
+            raise _DuplicateKey()
         value[key] = item
     return value
 
 
+def _parse_dialogue_json(raw, invalid_message):
+    try:
+        return json.loads(raw, object_pairs_hook=_unique_keys)
+    except _DuplicateKey:
+        raise ProviderError("The model response contains a duplicate JSON key.", code="invalid_output",
+                            outcome="failed") from None
+    except (ValueError, RecursionError):
+        raise ProviderError(invalid_message) from None
+
+
 def parse_review(raw, inputs, *, sources=_SOURCES, citation_rejections=None):
     known_ids = {entry["id"] for entry in inputs.get("requirements", ())}
-    try:
-        body = json.loads(raw, object_pairs_hook=_unique_keys)
-    except (ValueError, RecursionError):
-        raise ProviderError("The reviewer returned invalid JSON.") from None
+    body = _parse_dialogue_json(raw, "The reviewer returned invalid JSON.")
     if not isinstance(body, dict) or set(body) != {"findings"}:
         raise ProviderError("The reviewer returned an invalid findings report.")
     findings = body["findings"]
