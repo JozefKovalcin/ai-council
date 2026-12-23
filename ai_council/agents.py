@@ -3,7 +3,9 @@
 import json
 import re
 
-from .providers import CODEX_DEFAULT_MODEL, SUPPORTED_CODEX_MODELS
+from .providers import (
+    ALL_PROVIDERS, CODEX_DEFAULT_MODEL, is_cloud_provider, supported_models_for_provider,
+)
 
 
 ROLES = (
@@ -71,6 +73,10 @@ def _validate_generation(provider, settings):
         )):
             raise ValueError("Choose a supported Codex reasoning effort.")
         return
+    if is_cloud_provider(provider):
+        if settings:
+            raise ValueError(f"Unsupported {provider} generation setting.")
+        return
     if set(settings) - {"temperature", "top_p", "seed"}:
         raise ValueError("Unsupported Ollama generation setting.")
     for key, maximum in (("temperature", 2), ("top_p", 1)):
@@ -121,14 +127,16 @@ def _validate_agent(agent):
     )):
         raise ValueError("Check the agent name, role, instructions and model lengths.")
     provider, model = agent["provider"], agent["model"]
-    if provider == "codex":
-        if model not in SUPPORTED_CODEX_MODELS:
-            raise ValueError("Select a reviewed Codex model.")
-    elif provider != "ollama" or not _MODEL.fullmatch(model) or model.partition(":")[2].casefold() == "cloud":
+    if provider not in ALL_PROVIDERS:
+        raise ValueError("Select an Ollama local tag or a supported cloud provider.")
+    if is_cloud_provider(provider):
+        if model not in supported_models_for_provider(provider):
+            raise ValueError(f"Select a supported {provider} model.")
+    elif not _MODEL.fullmatch(model) or model.partition(":")[2].casefold() == "cloud":
         raise ValueError("Select an Ollama local tag or a reviewed Codex model.")
     capabilities = agent["capabilities"]
     if not _ordered_set(capabilities, CAPABILITIES) or "generate" not in capabilities or (
-        provider == "codex" and "stream_text" in capabilities
+        is_cloud_provider(provider) and "stream_text" in capabilities
     ):
         raise ValueError("Unsupported capability for this provider.")
     if not isinstance(agent["input_scope"], str) or agent["input_scope"] not in SCOPES or not _ordered_set(

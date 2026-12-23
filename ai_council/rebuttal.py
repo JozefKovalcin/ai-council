@@ -1,5 +1,5 @@
 from .findings import _parse_dialogue_json
-from .providers import ProviderError
+from .providers import ProviderError, cloud_provider_label
 
 
 _DECISIONS = ("accept", "reject", "unresolved")
@@ -25,8 +25,16 @@ REBUTTAL_SCHEMA = {
 }
 
 
-def parse_rebuttal(raw, findings, task, proposal, *, hybrid=False, downgrade_invalid_citations=False):
-    expected = {item["id"] for item in findings if item["source"] != "codex_proposal"}
+def parse_rebuttal(
+    raw, findings, task, proposal, *, hybrid=False, downgrade_invalid_citations=False,
+    cloud_proposal_stages=None,
+):
+    if cloud_proposal_stages is not None:
+        cloud_stages = tuple(cloud_proposal_stages)
+        expected = {item["id"] for item in findings if item["source"] in ("task", "ollama_proposal")}
+    else:
+        cloud_stages = ("codex_proposal",) if hybrid else ()
+        expected = {item["id"] for item in findings if item["source"] != "codex_proposal"}
     sources = {"task": task, "ollama_proposal": proposal}
     body = _parse_dialogue_json(raw, "The proposer returned invalid rebuttal JSON.")
     if not isinstance(body, dict) or set(body) != {"responses"} or not isinstance(body["responses"], list):
@@ -66,7 +74,24 @@ def parse_rebuttal(raw, findings, task, proposal, *, hybrid=False, downgrade_inv
         finding_id = finding["id"]
         if finding_id in responses:
             result.append(responses[finding_id])
-        if hybrid and finding["source"] in ("task", "codex_proposal"):
+        if cloud_proposal_stages is not None:
+            source = finding["source"]
+            if source in cloud_stages:
+                author = source.partition(":")[2] or source
+                result.append({
+                    "finding_id": finding_id, "decision": "unresolved", "proposal_author": author,
+                    "responded_by": None, "source": "none", "quote": "",
+                    "reason": f"No {cloud_provider_label(author)} rebuttal was requested within the configured cloud budget.",
+                })
+            elif source == "task":
+                for stage in cloud_stages:
+                    author = stage.partition(":")[2] or stage
+                    result.append({
+                        "finding_id": finding_id, "decision": "unresolved", "proposal_author": author,
+                        "responded_by": None, "source": "none", "quote": "",
+                        "reason": f"No {cloud_provider_label(author)} rebuttal was requested within the configured cloud budget.",
+                    })
+        elif hybrid and finding["source"] in ("task", "codex_proposal"):
             result.append({
                 "finding_id": finding_id, "decision": "unresolved", "proposal_author": "codex",
                 "responded_by": None, "source": "none", "quote": "",
@@ -75,7 +100,7 @@ def parse_rebuttal(raw, findings, task, proposal, *, hybrid=False, downgrade_inv
     return result
 
 
-def rebuttal_report(steps, task, findings, *, hybrid):
+def rebuttal_report(steps, task, findings, *, hybrid, cloud_proposal_stages=None):
     stages = {step["stage"]: step for step in steps}
     if "rebuttal" not in stages:
         if "revision" in stages:
@@ -85,7 +110,10 @@ def rebuttal_report(steps, task, findings, *, hybrid):
         raise ProviderError("The stored rebuttal is missing its structured review or original proposal.")
     proposal = stages["ollama_proposal"]["text"]
     response = stages["rebuttal"]
-    responses = parse_rebuttal(response["text"], findings, task, proposal, hybrid=hybrid)
+    responses = parse_rebuttal(
+        response["text"], findings, task, proposal, hybrid=hybrid,
+        cloud_proposal_stages=cloud_proposal_stages,
+    )
     generated = any(item["responded_by"] is not None for item in responses)
     if responses != response.get("rebuttals") or response["provider"] != ("ollama" if generated else "system"):
         raise ProviderError("The stored rebuttal does not match its saved responses.")

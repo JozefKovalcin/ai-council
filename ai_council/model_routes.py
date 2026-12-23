@@ -85,6 +85,15 @@ def create_model_router(database, *, require_origin, require_local, ollama=Ollam
     def details(model: Annotated[str, Query(min_length=1, max_length=192)]):
         return _operate(service.details, model)
 
+    @router.get("/capacity", dependencies=[Depends(require_local)])
+    def capacity(
+        model: Annotated[str, Query(min_length=1, max_length=192)],
+        context: Annotated[int, Query(ge=1, le=32768)] = 8192,
+    ):
+        if context not in (8192, 16384):
+            raise HTTPException(422, "Select an 8,192 or 16,384 token context.")
+        return _operate(service.capacity, model, context)
+
     @router.put("/settings")
     async def settings(request: Request):
         values = await _form(request, SettingsInput, require_origin)

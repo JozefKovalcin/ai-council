@@ -279,3 +279,26 @@ These are observed adapter-wide maxima for one cold/warm pair per model with the
 The two reports and raw samples are under `C:/Users/jozef/Documents/Codex/2026-12-23/nad/work/AI-Council/.council-local` in `t12-pdh-utc-gemma-16k-20261223-195825` and `t12-pdh-utc-gpt-oss-16k-20261223-195927`.
 
 A GPT-OSS 20B pair at the default 8K context recorded 15.59 GiB cold and 15.44 GiB warm, with 158 and 12 samples. The idle reading was 3.13 GiB, compared with 1.83 GiB in the 16K run. Relative to the respective idle readings, observed peaks rose by 12.46 GiB at 8K and 12.68 GiB at 16K. Both 8K strict checks passed. The report is in `t12-pdh-utc-gpt-oss-8k-20261223-200855` under the same directory. Repeat 8K with a comparable idle baseline before comparing context sizes.
+
+### December 23 live T07 repeatability & Codex Arm A baseline
+
+Three sequential checks ran on 2026-12-23 on the RX 9070 XT host (one local Ollama workload at a time, clean unload confirmed after each run):
+
+1. **Gemma 4 12B 8K near-capacity repeat** (`.council-local/t07-pdh-gemma-8k-20261223/pilot.json`, `long-context`, SK, 232 archive rows, 7,196 input tokens, Ollama 0.40.21, GPU residency):
+   - Cold: `12.698 s` total (`8.830 s` load), `0` cached tokens, peak system RAM `21.13 GiB` (`22,690,766,848` bytes), strict pass = No.
+   - Warm: `0.589 s` total (`0.004 s` load), `7,195` cached tokens, peak system RAM `21.40 GiB` (`22,974,881,792` bytes), strict pass = No.
+   - Note: Windows PDH counter `\GPU Adapter Memory(*)\Dedicated Usage` returned `counter_unavailable` during this run (`dedicated_vram_samples: 0`), so dedicated VRAM peak remains unrecorded for this repeat.
+2. **Three-model bilingual `requirement-extraction` cold/warm quality run** (`.council-local/t07-quality-re-warm-20261223.json`, run ID `2038db162ff04e80aefae9f503939474`, context `8192`, Ollama 0.40.21, unconstrained JSON, 0 cloud calls, clean unload `MODELS_STILL_LOADED:0`):
+
+| Model | Locale | State | Wall s | Load s | Gen tok/s | Input / cached tok | JSON valid | Strict pass | Placement |
+| --- | --- | --- | ---: | ---: | ---: | ---: | --- | --- | --- |
+| `gemma4:12b` | en | cold / warm | 9.318 / 0.863 | 8.301 / 0.003 | 128.64 / 129.35 | 156 / 0 & 151 | No / No | No / No | GPU |
+| `gemma4:12b` | sk | cold / warm | 9.790 / 1.437 | 8.297 / 0.003 | 112.36 / 111.62 | 244 / 0 & 239 | No / No | No / No | GPU |
+| `gpt-oss:20b` | en | cold / warm | 13.637 / 0.733 | 12.018 / 0.004 | 112.83 / 118.87 | 207 / 0 & 206 | Yes / Yes | No / No | GPU |
+| `gpt-oss:20b` | sk | cold / warm | 13.396 / 1.642 | 11.569 / 0.003 | 115.90 / 116.52 | 298 / 0 & 297 | No / No | No / No | GPU |
+| `qwen3.5:9b` | en | cold / warm | 7.754 / 0.703 | 6.832 / 0.004 | 90.43 / 90.64 | 155 / 0 & 151 | Yes / Yes | No / No | GPU |
+| `qwen3.5:9b` | sk | cold / warm | 8.546 / 2.489 | 5.998 / 0.003 | 88.24 / 87.87 | 247 / 0 & 243 | Yes / Yes | No / No | GPU |
+
+3. **Live Arm A cloud baseline (`requirement-extraction`, EN)** (`.council-local/t07-codex-re-en-20261223.json`, prompt SHA-256 `90f288dad27f8c6c24c2f59493ba82aaf9c7df9b9d90d607cfa6a8d3578c7af8`):
+   - **Codex CLI `0.177.4` (`gpt-6.2-sol`, low reasoning effort):** `4.634 s`, `12,475` input tokens (`0` cached), `96` output tokens, JSON valid = **Yes**, shape valid = **Yes**, matched IDs = `RE-CHECKSUM`, `RE-LOCAL`, `RE-EXIT` (`0` missing, `0` unexpected), strict pass = **PASS**.
+   - **Gemini CLI `0.74.1`:** installed and detected, but the live probe failed upstream because Gemini CLI `0.74.1` no longer supports individual Google accounts (`This client is no longer supported for Gemini Code Assist for individuals`; requires a Google Cloud / Enterprise account with `GOOGLE_CLOUD_PROJECT`). Arm A Gemini baseline remains pending an eligible GCP/Enterprise account.

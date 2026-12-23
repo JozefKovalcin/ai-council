@@ -8,10 +8,16 @@ from .benchmark import benchmark
 from .evidence import CLAIM_CLASSES, EVIDENCE_KINDS, VERIFICATION_STATUSES
 from .benchmark_dataset import LOCALES
 from .local_model_schedule import local_model_session
-from .providers import CODEX_DEFAULT_MODEL, Codex, Ollama, ProviderError, find_codex
+from .providers import (
+    ALL_PROVIDERS, CLOUD_PROVIDERS, CLOUD_PROVIDER_SPECS, CODEX_DEFAULT_MODEL, Codex, Ollama, ProviderError,
+    check_cloud_provider_health, create_cloud_provider, find_codex,
+)
 from .requirements import PRIORITIES, REVIEW_STATUSES, extract_requirements, manual_requirements
 from .sessions import open_store
-from .workflow import TEMPLATE_WORKFLOWS, run_council, validate_task, workflow_preset
+from .workflow import (
+    ALL_WORKFLOW_TEMPLATES, CONFIGURABLE_COUNCIL_WORKFLOW, TEMPLATE_WORKFLOWS, council_uses_cloud,
+    normalize_council_config, run_council, validate_task, workflow_preset,
+)
 from .workload import WorkloadBusy, local_workload
 
 
@@ -58,6 +64,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Run a local or hybrid prompt-engineering council.")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("models", help="List installed local Ollama models.")
+    commands.add_parser("providers", help="List local and subscription CLI providers and their status.")
     commands.add_parser("history", help="List recent sessions from the local database.")
     show = commands.add_parser("show", help="Read a session and its completed stages.")
     show.add_argument("session_id")
@@ -124,16 +131,24 @@ def main(argv=None):
     run.add_argument("--session-id", help="Run a prepared session.")
     run.add_argument("--revision", type=int, help="Approve this exact revision of the prepared session.")
     run.add_argument("--model", help="Ollama model. Defaults to the saved model for a prepared session.")
-    run.add_argument("--template", choices=TEMPLATE_WORKFLOWS, default="master_prompt",
+    run.add_argument("--template", choices=ALL_WORKFLOW_TEMPLATES, default="master_prompt",
                      help="Council output template. Resume uses the saved template.")
     run.add_argument("--allow-cloud", action="store_true", help=(
         "Send the task, approved requirement entries if present, and local model outputs through Codex. "
         "Each payload is shown on stderr before it is sent. Up to two Codex calls."
     ))
     run.add_argument("--codex-exe", help="Path to the native Codex executable, if it is not found automatically.")
+    run.add_argument("--claude-exe", help="Path to the Claude Code CLI executable, if not on PATH.")
+    run.add_argument("--gemini-exe", help="Path to the Gemini CLI executable, if not on PATH.")
+    run.add_argument("--kimi-exe", help="Path to the Kimi CLI executable, if not on PATH.")
     run.add_argument("--codex-model", help=f"Select a supported Codex model (default: {CODEX_DEFAULT_MODEL}).")
     run.add_argument("--codex-effort", choices=("low", "medium", "high", "xhigh", "max", "ultra"),
                      help="Reasoning effort supported by the selected Codex model.")
+    run.add_argument("--main-brain-provider", choices=ALL_PROVIDERS,
+                     help="Provider that performs final synthesis (default: codex when --allow-cloud, else ollama).")
+    run.add_argument("--main-brain-model", help="Model for the main brain provider.")
+    run.add_argument("--council-member", action="append", default=[],
+                     help="Add a paid cloud model to the council as provider:model:role (role: proposer or reviewer).")
     run.add_argument("--timeout", type=int, default=120, help="Provider timeout in seconds (default: 120).")
     run.add_argument("--json", action="store_true", help="Print the entire workflow result as JSON.")
     resume = commands.add_parser("resume", help="Continue a session from its stored checkpoints.")
@@ -143,6 +158,9 @@ def main(argv=None):
         "for outstanding stages within the saved cloud budget. Each cloud payload is previewed."
     ))
     resume.add_argument("--codex-exe", help="Path to the native Codex executable, if it is not found automatically.")
+    resume.add_argument("--claude-exe", help="Path to the Claude Code CLI executable, if not on PATH.")
+    resume.add_argument("--gemini-exe", help="Path to the Gemini CLI executable, if not on PATH.")
+    resume.add_argument("--kimi-exe", help="Path to the Kimi CLI executable, if not on PATH.")
     resume.add_argument("--timeout", type=int, help="Provider timeout for legacy runs without a saved timeout.")
     resume.add_argument("--json", action="store_true", help="Print all stages and identify reused stages.")
     for execution in (run, resume):
@@ -153,6 +171,29 @@ def main(argv=None):
         if options.command == "models":
             models = Ollama(timeout=5).models()
             print(json.dumps(models, indent=2))
+            return 0
+        if options.command == "providers":
+            entries = []
+            try:
+                ollama_version = Ollama(timeout=5).health().version
+                entries.append({"id": "ollama", "display_name": "Ollama", "kind": "local",
+                                "status": "available", "version": ollama_version})
+            except ProviderError as error:
+                entries.append({"id": "ollama", "display_name": "Ollama", "kind": "local",
+                                "status": error.code, "version": None})
+            for pid in CLOUD_PROVIDERS:
+                spec = CLOUD_PROVIDER_SPECS[pid]
+                try:
+                    health = check_cloud_provider_health(pid, timeout=5)
+                    status, version = "available", health.version
+                except ProviderError as error:
+                    status, version = error.code, None
+                entries.append({
+                    "id": pid, "display_name": spec.display_name, "kind": "cloud",
+                    "destination": spec.destination, "default_model": spec.default_model,
+                    "models": list(spec.models), "status": status, "version": version,
+                })
+            print(json.dumps(entries, indent=2))
             return 0
         if options.command in ("history", "show"):
             with open_store() as store:
@@ -233,8 +274,12 @@ def main(argv=None):
             print(json.dumps(result, indent=2))
             return 0 if result["complete"] else 1
         if options.command == "resume":
-            if options.codex_exe and not options.allow_cloud:
-                parser.error("--codex-exe requires --allow-cloud")
+            exe_map = {
+                "codex": options.codex_exe, "claude": options.claude_exe,
+                "gemini": options.gemini_exe, "kimi": options.kimi_exe,
+            }
+            if any(exe_map.values()) and not options.allow_cloud:
+                parser.error("Cloud executable flags require --allow-cloud")
             with local_workload(), open_store() as store:
                 session = store.get(options.session_id)
                 preset = None if session is None else workflow_preset(session["workflow_version"])
@@ -248,43 +293,64 @@ def main(argv=None):
                     timeout = saved["execution"]["timeout"] or options.timeout or 120
                     context = saved["execution"]["context"] or options.context or 8192
                     model = Ollama(saved["local_model"], timeout, context=context)
+                    council_config = saved.get("council_config")
                     cloud = None
+                    cloud_factory = None
                     if saved["pending_cloud_stages"]:
-                        cloud = Codex(
-                            find_codex(options.codex_exe), saved["codex_model"], timeout,
-                            saved["cloud_usage"]["codex_effort"],
-                        )
+                        if saved["workflow_version"] == CONFIGURABLE_COUNCIL_WORKFLOW:
+                            def cloud_factory(_stage, provider, model_name, reasoning_effort):
+                                return create_cloud_provider(
+                                    provider, model=model_name, executable=exe_map.get(provider),
+                                    timeout=timeout, reasoning_effort=reasoning_effort,
+                                )
+                        else:
+                            cloud = Codex(
+                                find_codex(options.codex_exe), saved["codex_model"], timeout,
+                                saved["cloud_usage"]["codex_effort"],
+                            )
+                    has_cloud = cloud is not None or cloud_factory is not None
                     with local_model_session(model, defer_residency=True) as scheduled:
                         result = run_council(
-                            saved["task"], scheduled, cloud, _preview_cloud if cloud else None,
+                            saved["task"], scheduled, cloud, _preview_cloud if has_cloud else None,
                             checkpoint=checkpoint, requirements=entries,
                             completed_steps=saved["steps"],
-                            before_cloud=checkpoint.reserve_cloud if cloud else None,
+                            before_cloud=checkpoint.reserve_cloud if has_cloud else None,
                             before_local=checkpoint.reserve_local,
                             workflow_version=saved["workflow_version"],
                             hybrid=saved["mode"] == "hybrid",
                             project_context=store.context_for_session(options.session_id),
+                            council_config=council_config,
+                            cloud_factory=cloud_factory,
                         )
                 result["reused_stages"] = [step["stage"] for step in saved["steps"]]
                 _add_run_metadata(store, result, options.session_id, saved["requirements_revision"], entries)
             print(json.dumps(result, indent=2) if options.json else _terminal_text(result["final"]))
             return 0
-        if (options.codex_exe or options.codex_model or options.codex_effort) and not options.allow_cloud:
-            parser.error("Codex options require --allow-cloud")
+        exe_map = {
+            "codex": options.codex_exe, "claude": options.claude_exe,
+            "gemini": options.gemini_exe, "kimi": options.kimi_exe,
+        }
+        if (options.codex_exe or options.codex_model or options.codex_effort
+                or options.claude_exe or options.gemini_exe or options.kimi_exe) and not options.allow_cloud:
+            parser.error("Cloud provider options require --allow-cloud")
         if options.session_id is None:
             if options.task is None or not options.model or options.revision is not None:
                 parser.error("A direct run requires task text and --model. Use --revision with --session-id.")
             task = _read_task(options.task)
         elif options.task is not None or options.revision is None or options.revision < 1:
             parser.error("A prepared run requires --session-id and a positive --revision, without task text.")
-        cloud = None
-        codex_model = None
-        if options.allow_cloud:
-            codex_model = options.codex_model or CODEX_DEFAULT_MODEL
-            cloud = Codex(find_codex(options.codex_exe), codex_model, options.timeout, options.codex_effort)
         entries = None
         model = options.model
-        workflow_version = TEMPLATE_WORKFLOWS[options.template]
+        use_configurable = (
+            options.main_brain_provider is not None
+            or bool(options.council_member)
+            or options.template not in TEMPLATE_WORKFLOWS
+        )
+        cloud = None
+        cloud_factory = None
+        codex_model = None
+        council_config = None
+        workflow_version = TEMPLATE_WORKFLOWS.get(options.template, CONFIGURABLE_COUNCIL_WORKFLOW)
         with local_workload(), open_store() as store:
             store.mark_interrupted()
             if options.session_id is not None:
@@ -296,20 +362,68 @@ def main(argv=None):
                 task = saved["task"]
                 model = options.model or saved["local_model"]
                 entries = saved["registry"]["entries"]
+            if use_configurable:
+                parsed_members = []
+                for spec in options.council_member:
+                    parts = spec.split(":")
+                    if len(parts) != 3:
+                        raise ValueError("Format --council-member as provider:model:role.")
+                    m_provider, m_model, m_role = parts
+                    parsed_members.append({
+                        "provider": m_provider, "model": m_model or None, "role": m_role,
+                        "reasoning_effort": options.codex_effort if m_provider == "codex" else None,
+                    })
+                if not parsed_members and options.allow_cloud and options.main_brain_provider is None:
+                    parsed_members.append({
+                        "provider": "codex", "model": options.codex_model or None, "role": "proposer",
+                        "reasoning_effort": options.codex_effort,
+                    })
+                brain_provider = options.main_brain_provider or ("codex" if options.allow_cloud else "ollama")
+                brain_model = options.main_brain_model or (
+                    options.codex_model if brain_provider == "codex" else (model if brain_provider == "ollama" else None)
+                )
+                council_config = normalize_council_config(
+                    {
+                        "template": options.template,
+                        "main_brain": {
+                            "provider": brain_provider, "model": brain_model,
+                            "reasoning_effort": options.codex_effort if brain_provider == "codex" else None,
+                        },
+                        "council_members": parsed_members,
+                    },
+                    local_model=model, template=options.template,
+                )
+                workflow_version = CONFIGURABLE_COUNCIL_WORKFLOW
+                is_hybrid = council_uses_cloud(council_config)
+                if is_hybrid and not options.allow_cloud:
+                    parser.error("Cloud main brain or council members require --allow-cloud.")
+                if is_hybrid:
+                    def cloud_factory(_stage, provider, model_name, reasoning_effort):
+                        return create_cloud_provider(
+                            provider, model=model_name, executable=exe_map.get(provider),
+                            timeout=options.timeout, reasoning_effort=reasoning_effort,
+                        )
+            else:
+                if options.allow_cloud:
+                    codex_model = options.codex_model or CODEX_DEFAULT_MODEL
+                    cloud = Codex(find_codex(options.codex_exe), codex_model, options.timeout, options.codex_effort)
+                is_hybrid = cloud is not None
+            has_cloud = cloud is not None or cloud_factory is not None
             local = Ollama(model, options.timeout, context=options.context)
             with store.session(
-                task, model, codex_model, hybrid=cloud is not None,
+                task, model, codex_model, hybrid=is_hybrid,
                 prepared_id=options.session_id, revision=options.revision, codex_effort=options.codex_effort,
-                workflow_version=workflow_version, context=options.context, timeout=options.timeout, pin_local_budget=True,
+                workflow_version=workflow_version, context=options.context, timeout=options.timeout,
+                pin_local_budget=True, council_config=council_config,
             ) as session:
                 session_id, save = session
                 print(f"Session {session_id}", file=sys.stderr)
                 with local_model_session(local, defer_residency=True) as scheduled:
                     result = run_council(
-                        task, scheduled, cloud, _preview_cloud if cloud else None, checkpoint=save, requirements=entries,
-                        before_cloud=save.reserve_cloud if cloud else None,
-                        before_local=save.reserve_local,
-                        workflow_version=workflow_version,
+                        task, scheduled, cloud, _preview_cloud if has_cloud else None, checkpoint=save,
+                        requirements=entries, before_cloud=save.reserve_cloud if has_cloud else None,
+                        before_local=save.reserve_local, workflow_version=workflow_version,
+                        council_config=council_config, cloud_factory=cloud_factory,
                     )
             _add_run_metadata(store, result, session_id, options.revision, entries)
         print(json.dumps(result, indent=2) if options.json else _terminal_text(result["final"]))

@@ -442,3 +442,113 @@ class HybridApiTests(unittest.TestCase):
         self.assertEqual(saved["status"], "cancelled")
         self.assertEqual(saved["cloud_usage"]["attempted_stages"], [])
         self.assertEqual([step["stage"] for step in saved["steps"]], ["ollama_proposal"])
+
+
+class MultiProviderApiTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory(dir=Path.cwd())
+        self.addCleanup(directory.cleanup)
+        self.database = Path(directory.name) / "council.sqlite3"
+        self.dispatched = []
+
+        def make_provider(name):
+            dispatched = self.dispatched
+
+            def factory(check_cancelled, *, model=None, **_settings):
+                class FakeCloud:
+                    def generate(self, prompt, *, format_schema=None):
+                        check_cancelled()
+                        dispatched.append((name, model, format_schema is not None))
+                        if format_schema is not None:
+                            return Generation('{"findings":[]}', model, {})
+                        text = FINAL if "candidates" in prompt or "revised_ollama_proposal" in prompt else f"{name} proposal."
+                        return Generation(text, model, {})
+                return FakeCloud()
+            return factory
+
+        from ai_council.providers import ProviderHealth
+
+        self.app = create_app(
+            self.database,
+            ollama=FixtureOllama,
+            codex=make_provider("codex"),
+            cloud_providers={
+                "claude": make_provider("claude"),
+                "gemini": make_provider("gemini"),
+                "kimi": make_provider("kimi"),
+            },
+            cloud_health={
+                pid: (lambda: ProviderHealth("1.0.0", True))
+                for pid in ("codex", "claude", "gemini", "kimi")
+            },
+        )
+        self.client = self.enterContext(TestClient(self.app, base_url=ORIGIN))
+
+    def wait_for(self, check):
+        deadline = monotonic() + 5
+        while monotonic() < deadline:
+            value = check()
+            if value is not None:
+                return value
+            sleep(0.02)
+        self.fail("Multi-provider session did not reach expected state.")
+
+    def test_providers_endpoint_lists_ollama_and_subscription_clis(self):
+        response = self.client.get("/api/providers")
+        self.assertEqual(response.status_code, 200, response.text)
+        data = response.json()
+        self.assertEqual([item["id"] for item in data["providers"]], ["ollama", "codex", "claude", "gemini", "kimi"])
+        self.assertIn("gemma4:12b", data["local_models"])
+
+    def test_configurable_council_routes_proposer_reviewer_and_main_brain_with_approvals(self):
+        response = self.client.post(
+            "/api/sessions", headers=HEADERS,
+            json={
+                "task": TASK,
+                "model": "fixture",
+                "mode": "hybrid",
+                "main_brain": {"provider": "claude", "model": "sonnet"},
+                "council_members": [
+                    {"provider": "gemini", "model": "gemini-2.5-pro", "role": "proposer"},
+                    {"provider": "kimi", "model": "kimi-k2.5", "role": "reviewer"},
+                ],
+            },
+        )
+        self.assertEqual(response.status_code, 202, response.text)
+        location = response.headers["location"]
+
+        expected = [
+            ("gemini", "Gemini via Gemini CLI", "cloud_proposal:gemini", 1, 3),
+            ("kimi", "Kimi via Kimi CLI", "cloud_review:kimi", 2, 3),
+            ("claude", "Claude via Claude Code CLI", "synthesis", 3, 3),
+        ]
+        for provider, destination, stage, attempt, limit in expected:
+            def find_preview():
+                r = self.client.get(location + "/cloud-preview")
+                if r.status_code != 200:
+                    return None
+                data = r.json()
+                return data if data["stage"] == stage else None
+            preview = self.wait_for(find_preview)
+            self.assertEqual(preview["provider"], provider)
+            self.assertEqual(preview["destination"], destination)
+            self.assertEqual((preview["attempt"], preview["limit"]), (attempt, limit))
+            approve = self.client.post(location + "/cloud-preview/" + preview["id"] + "/approve", headers=HEADERS)
+            self.assertEqual(approve.status_code, 202)
+
+        def completed():
+            d = self.client.get(location).json()
+            return d if d["status"] == "complete" else None
+        detail = self.wait_for(completed)
+        self.assertEqual(detail["council_config"]["main_brain"]["provider"], "claude")
+        self.assertEqual(detail["cloud_budget"]["attempted_stages"], [
+            "cloud_proposal:gemini", "cloud_review:kimi", "synthesis",
+        ])
+        self.assertEqual(self.dispatched, [
+            ("gemini", "gemini-2.5-pro", False),
+            ("kimi", "kimi-k2.5", True),
+            ("claude", "sonnet", False),
+        ])
+        exported = self.client.get(location + "/export?format=json").json()
+        self.assertEqual(exported["council_config"]["main_brain"]["model"], "sonnet")
+        self.assertEqual(len(exported["council_config"]["council_members"]), 2)

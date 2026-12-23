@@ -11,20 +11,23 @@ from .agents import AgentCatalog, default_agents, encode_catalog
 from .evidence import EvidenceRegistry
 from .final_verification import verification_report
 from .findings import findings_report
-from .providers import Ollama, ProviderError
+from .providers import (
+    CLOUD_PROVIDERS, Ollama, ProviderError, cloud_provider_label, is_cloud_provider,
+)
 from .project_context import ContextSelectionError, MAX_CONTEXT_BYTES
 from .rebuttal import rebuttal_report
 from .requirements import revise_entries
 from .workflow import (
-    LEGACY_WORKFLOW, LOCAL_ONLY_PRESET_WORKFLOW, PROBLEM_SOLVING_WORKFLOW, QUICK_PRESET_WORKFLOW, REBUTTAL_WORKFLOW,
-    cloud_stage_order, completed_stages, has_final_verification, local_generation_stages, minimum_local_calls_remaining,
-    pending_cloud_stages, proposal_prompt_bytes, stage_order, workflow_preset, workflow_template,
+    CONFIGURABLE_COUNCIL_WORKFLOW, LEGACY_WORKFLOW, LOCAL_ONLY_PRESET_WORKFLOW, PROBLEM_SOLVING_WORKFLOW,
+    QUICK_PRESET_WORKFLOW, REBUTTAL_WORKFLOW, cloud_stage_order, completed_stages, council_uses_cloud,
+    has_final_verification, local_generation_stages, minimum_local_calls_remaining, normalize_council_config,
+    pending_cloud_stages, proposal_prompt_bytes, stage_order, stage_provider_map, workflow_preset, workflow_template,
 )
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DATABASE = PROJECT_ROOT / ".council-local" / "council.sqlite3"
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 _RECENT_LOCAL_ATTEMPTS = 50
 _RERUN_DRAFT_LIMIT = 10
 _FINGERPRINT = re.compile(r"[0-9a-f]{64}")
@@ -93,10 +96,14 @@ _V12_COLUMNS = {
     "archived_executions": ("session_id", "execution_revision", "data"),
     "archived_steps": ("session_id", "execution_revision", "stage", "position", "data"),
 }
+_V14_COLUMNS = {
+    **_V12_COLUMNS,
+    "session_council_configs": ("session_id", "config"),
+}
 _SCHEMAS = {
     1: _V1_COLUMNS, 2: _V2_COLUMNS, 3: _V3_COLUMNS, 4: _V4_COLUMNS,
     5: _V5_COLUMNS, 6: _V6_COLUMNS, 7: _V7_COLUMNS, 8: _V8_COLUMNS, 9: _V9_COLUMNS, 10: _V10_COLUMNS,
-    11: _V11_COLUMNS, 12: _V12_COLUMNS, 13: _V12_COLUMNS,
+    11: _V11_COLUMNS, 12: _V12_COLUMNS, 13: _V12_COLUMNS, 14: _V14_COLUMNS,
 }
 
 
@@ -108,10 +115,17 @@ class CloudApprovalExpired(SessionCancelled):
     """The browser did not approve the current cloud request in time."""
 
     reason = "Codex approval expired."
+    _ALL_REASONS = frozenset(f"{cloud_provider_label(provider)} approval expired." for provider in CLOUD_PROVIDERS)
 
-    def __init__(self, stage=None):
+    def __init__(self, stage=None, *, provider="codex"):
+        self.provider = provider
+        self.reason = f"{cloud_provider_label(provider)} approval expired."
         super().__init__(self.reason)
         self.stage = stage
+
+    @classmethod
+    def is_expiry_error(cls, message: str | None) -> bool:
+        return message in cls._ALL_REASONS
 
 
 class CloudDispatchCancelled(SessionCancelled):
@@ -149,8 +163,15 @@ def validate_rerun_draft_source(session, *, expected_state_revision: int, expect
         raise ValueError("The source execution still has an active reservation.")
 
 
-def _required_preset_local_stages(replacement=None, *, version=LOCAL_ONLY_PRESET_WORKFLOW):
-    required = set(local_generation_stages(version == QUICK_PRESET_WORKFLOW, version, include_optional=False))
+def _required_preset_local_stages(replacement=None, *, version=LOCAL_ONLY_PRESET_WORKFLOW, council_config=None):
+    if workflow_preset(version) == "custom":
+        from .preset_run import preset_steps
+
+        custom_recipe = council_config.get("custom") if isinstance(council_config, dict) else None
+        hybrid = any(is_cloud_provider(stage.provider) for stage in preset_steps(preset="custom", custom=custom_recipe))
+    else:
+        hybrid = version != LOCAL_ONLY_PRESET_WORKFLOW
+    required = set(local_generation_stages(hybrid, version, include_optional=False, council_config=council_config))
     if replacement is not None:
         required.add(replacement["stage"])
     return required
@@ -506,6 +527,15 @@ def open_store(path: Path = DATABASE, *, project_root: Path = PROJECT_ROOT):
                     """)
                     connection.execute("INSERT INTO rerun_drafts SELECT * FROM rerun_drafts_v12")
                     connection.execute("DROP TABLE rerun_drafts_v12")
+                    version = 13
+                if version == 13:
+                    _check_schema(connection, _V12_COLUMNS)
+                    connection.execute("""
+                        CREATE TABLE session_council_configs (
+                            session_id TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id),
+                            config TEXT NOT NULL
+                        )
+                    """)
                     _check_integrity(connection)
                     connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
                 elif version != SCHEMA_VERSION:
@@ -566,31 +596,98 @@ class SessionStore:
         self.schema_version = schema_version
         self._owners = {}
 
+    def _council_config(self, session_id):
+        if self.schema_version < 14:
+            return None
+        row = self.connection.execute(
+            "SELECT config FROM session_council_configs WHERE session_id=?", (session_id,),
+        ).fetchone()
+        return json.loads(row["config"]) if row is not None else None
+
+    @staticmethod
+    def _cloud_model_summary(council_config):
+        brain = council_config["main_brain"]
+        if is_cloud_provider(brain["provider"]):
+            return f"{brain['provider']}:{brain['model']}"
+        if council_config["council_members"]:
+            member = council_config["council_members"][0]
+            return f"{member['provider']}:{member['model']}"
+        return None
+
     @contextmanager
     def session(self, task: str, local_model: str, codex_model: str | None, *, hybrid: bool,
                 prepared_id: str | None = None, revision: int | None = None, codex_effort: str | None = None,
                 workflow_version: int = LEGACY_WORKFLOW, context: int | None = None, timeout: int | None = None,
-                context_snapshot_id: int | None = None, pin_local_budget=False):
-        local_stages = local_generation_stages(hybrid, workflow_version)
-        cloud_stages = cloud_stage_order(hybrid, workflow_version)
+                context_snapshot_id: int | None = None, pin_local_budget=False, council_config: dict | None = None):
+        if workflow_version == CONFIGURABLE_COUNCIL_WORKFLOW:
+            council_config = normalize_council_config(council_config, local_model=local_model)
+            hybrid = council_uses_cloud(council_config)
+            if codex_model is None:
+                codex_model = self._cloud_model_summary(council_config)
+            if codex_effort is None and council_config["main_brain"]["provider"] == "codex":
+                codex_effort = council_config["main_brain"].get("reasoning_effort")
+        elif workflow_preset(workflow_version) is not None and council_config is not None:
+            preset_name = workflow_preset(workflow_version)
+            if preset_name == "local_only":
+                raise ValueError("The Local Only preset requires a pinned local budget and no Codex settings.")
+            if preset_name == "custom":
+                if not isinstance(council_config, dict) or not isinstance(council_config.get("custom"), dict):
+                    raise ValueError("Provide a valid custom workflow recipe.")
+                council_config = {"preset": "custom", "custom": council_config["custom"]}
+            else:
+                if not isinstance(council_config, dict) or not isinstance(council_config.get("main_brain"), dict):
+                    raise ValueError("Provide a valid main brain selection for the preset.")
+                council_config = {
+                    "preset": preset_name,
+                    "main_brain": council_config["main_brain"],
+                }
+        elif council_config is not None:
+            raise ValueError("Council configuration requires the configurable council workflow.")
         preset = workflow_preset(workflow_version)
+        if preset == "custom":
+            from .preset_run import preset_plan
+
+            custom_recipe = council_config.get("custom") if isinstance(council_config, dict) else None
+            plan = preset_plan(preset="custom", custom=custom_recipe)
+            hybrid = plan.planned_cloud_calls > 0
+            if not pin_local_budget or prepared_id is not None or context_snapshot_id is not None:
+                raise ValueError("Custom workflows require a direct run with a pinned local budget.")
+            context = max(stage.context_budget for stage in plan.stages)
+            timeout = max(stage.timeout for stage in plan.stages)
+            local_call_limit = plan.limits.local_calls
+            if hybrid:
+                synthesis = next(stage for stage in plan.stages if stage.node == "synthesis")
+                codex_model = (
+                    synthesis.model if synthesis.provider == "codex"
+                    else f"{synthesis.provider}:{synthesis.model}"
+                )
+        local_stages = local_generation_stages(hybrid, workflow_version, council_config=council_config)
+        cloud_stages = cloud_stage_order(hybrid, workflow_version, council_config=council_config)
         # Budget every potential local stage plus one slot. Explicit resume can use any remaining slots.
-        local_call_limit = len(local_stages) + 1 if pin_local_budget else None
-        if preset is not None:
+        if preset != "custom":
+            local_call_limit = len(local_stages) + 1 if pin_local_budget else None
+        if preset is not None and preset != "custom":
             from .preset_run import preset_plan
 
             if preset == "local_only" and (not pin_local_budget or codex_model is not None or codex_effort is not None):
                 raise ValueError("The Local Only preset requires a pinned local budget and no Codex settings.")
             context = _DEFAULT_PRESET_CONTEXT if context is None else context
-            plan = preset_plan(context=context, preset=preset)
-            if preset == "quick":
-                synthesis = next(stage for stage in plan.stages if stage.provider == "codex")
+            main_brain = council_config.get("main_brain") if isinstance(council_config, dict) else None
+            plan = preset_plan(context=context, preset=preset, main_brain=main_brain)
+            if preset != "local_only":
+                synthesis = next(stage for stage in plan.stages if stage.node == "synthesis")
+                expected_cloud_model = (
+                    synthesis.model if synthesis.provider == "codex"
+                    else f"{synthesis.provider}:{synthesis.model}"
+                )
                 if (
-                    not pin_local_budget or local_model != plan.stages[0].model or codex_model != synthesis.model
+                    not pin_local_budget or local_model != plan.stages[0].model
+                    or codex_model not in (synthesis.model, expected_cloud_model)
                     or codex_effort is not None or prepared_id is not None or context_snapshot_id is not None
                     or (timeout is not None and timeout != synthesis.timeout)
                 ):
-                    raise ValueError("The Quick preset requires its fixed models, settings and a pinned local budget.")
+                    raise ValueError(f"The {preset.title()} preset requires its fixed models, settings and a pinned local budget.")
+                codex_model = expected_cloud_model
                 timeout = synthesis.timeout
             local_call_limit = plan.limits.local_calls
         session_id = prepared_id if prepared_id is not None else uuid4().hex
@@ -623,6 +720,11 @@ class SessionStore:
                 """, (mode, local_model, codex_model, revision, workflow_version, session_id, task, revision, session_id))
                 if updated.rowcount != 1:
                     raise ValueError("The session is not a draft at that revision. Review the current intake.")
+            if council_config is not None:
+                self.connection.execute(
+                    "INSERT INTO session_council_configs(session_id, config) VALUES (?, ?)",
+                    (session_id, json.dumps(council_config, ensure_ascii=False, sort_keys=True, separators=(",", ":"))),
+                )
             if cloud_stages:
                 self.connection.execute(
                     "INSERT INTO cloud_runs(session_id, codex_effort, max_calls) VALUES (?,?,?)",
@@ -643,7 +745,7 @@ class SessionStore:
                 self.connection.execute("INSERT INTO session_contexts VALUES (?, ?)", (session_id, context_snapshot_id))
                 snapshot = self.context_for_session(session_id)
                 if context is not None and proposal_prompt_bytes(
-                    task, requirements, snapshot["items"], workflow_version,
+                    task, requirements, snapshot["items"], workflow_version, council_config=council_config,
                 ) > Ollama(context=context).max_prompt_bytes:
                     raise ContextSelectionError(
                         "The task, requirements, and project snapshot exceed the chosen Ollama context. "
@@ -731,12 +833,15 @@ class SessionStore:
             if saved["requirements_revision"] != (saved["registry"] or {}).get("revision"):
                 raise ValueError("The requirements revision changed. Start a newly reviewed run.")
             version = saved["workflow_version"]
-            completed = completed_stages(saved["steps"], hybrid, version)
-            pending = pending_cloud_stages(hybrid, completed, version)
+            council_config = saved.get("council_config")
+            completed = completed_stages(saved["steps"], hybrid, version, council_config=council_config)
+            pending = pending_cloud_stages(hybrid, completed, version, council_config=council_config)
             if pending and not allow_cloud:
                 raise ValueError("Pending hybrid stages require fresh --allow-cloud authorization.")
             if hybrid:
-                self._check_cloud_progress(saved["cloud_usage"], completed, cloud_stage_order(hybrid, version))
+                self._check_cloud_progress(
+                    saved["cloud_usage"], completed, cloud_stage_order(hybrid, version, council_config=council_config),
+                )
             local_usage = saved["local_usage"]
             if local_usage["reserved"]:
                 raise ValueError("An outstanding local reservation must be reconciled before resuming.")
@@ -1288,8 +1393,11 @@ class SessionStore:
                 raise ValueError("Local attempts require an active session.")
             hybrid = saved["mode"] == "hybrid"
             version = saved["workflow_version"]
-            completed = completed_stages(saved["steps"], hybrid, version)
-            if stage != stage_order(hybrid, version)[len(completed)] or stage not in local_generation_stages(hybrid, version):
+            council_config = saved.get("council_config")
+            completed = completed_stages(saved["steps"], hybrid, version, council_config=council_config)
+            if stage != stage_order(hybrid, version, council_config=council_config)[len(completed)] or (
+                stage not in local_generation_stages(hybrid, version, council_config=council_config)
+            ):
                 raise ValueError("The requested local stage is out of order or uses another provider.")
             if stage in saved.get("inherited_steps", {}):
                 raise ValueError("A retained checkpoint cannot reserve a new local attempt.")
@@ -1301,7 +1409,9 @@ class SessionStore:
                 raise LocalBudgetExhausted("The local call budget for this execution is exhausted.")
             self.require_local_budget(saved)
             if workflow_preset(version) is not None and remaining is not None:
-                mandatory = _required_preset_local_stages(saved.get("replacement"), version=version)
+                mandatory = _required_preset_local_stages(
+                    saved.get("replacement"), version=version, council_config=council_config,
+                )
                 if stage not in mandatory and remaining <= self._required_local_calls(saved):
                     raise LocalBudgetExhausted("The remaining local calls are reserved for required preset stages.")
             revision = saved["execution"]["execution_revision"]
@@ -1319,8 +1429,12 @@ class SessionStore:
         version = saved["workflow_version"]
         if workflow_preset(version) is not None:
             completed = {step["stage"] for step in saved["steps"]} | saved.get("inherited_steps", {}).keys()
-            return len(_required_preset_local_stages(saved.get("replacement"), version=version) - completed)
-        return minimum_local_calls_remaining(saved["steps"], saved["mode"] == "hybrid", version)
+            return len(_required_preset_local_stages(
+                saved.get("replacement"), version=version, council_config=saved.get("council_config"),
+            ) - completed)
+        return minimum_local_calls_remaining(
+            saved["steps"], saved["mode"] == "hybrid", version, council_config=saved.get("council_config"),
+        )
 
     @staticmethod
     def require_local_budget(saved):
@@ -1344,10 +1458,12 @@ class SessionStore:
             if saved is None or saved["status"] != "running" or saved["mode"] != "hybrid" or not self._owns(session_id, owner):
                 raise ValueError("Cloud attempts require an active hybrid session.")
             version = saved["workflow_version"]
-            cloud_stages = cloud_stage_order(True, version)
-            completed = completed_stages(saved["steps"], hybrid=True, workflow_version=version)
+            council_config = saved.get("council_config")
+            cloud_stages = cloud_stage_order(True, version, council_config=council_config)
+            completed = completed_stages(saved["steps"], hybrid=True, workflow_version=version,
+                                         council_config=council_config)
             self._check_cloud_progress(saved["cloud_usage"], completed, cloud_stages)
-            if stage not in cloud_stages or stage != stage_order(True, version)[len(completed)]:
+            if stage not in cloud_stages or stage != stage_order(True, version, council_config=council_config)[len(completed)]:
                 raise ValueError("The requested cloud stage is out of order.")
             self.require_local_budget(saved)
             self.connection.execute(
@@ -1461,28 +1577,36 @@ class SessionStore:
                 raise ValueError("The retained stage requires a verified inherited checkpoint.")
             hybrid = state["mode"] == "hybrid"
             version = state["workflow_version"]
+            council_config = self._council_config(session_id)
             preset = workflow_preset(version)
-            order = stage_order(hybrid, version)
+            order = stage_order(hybrid, version, council_config=council_config)
             if version >= REBUTTAL_WORKFLOW:
                 previous = tuple(row["stage"] for row in self.connection.execute(
                     "SELECT stage FROM steps WHERE session_id=? ORDER BY rowid", (session_id,),
                 ))
                 if (*previous, step["stage"]) != order[:len(previous) + 1]:
                     raise ValueError("The workflow checkpoint is out of order.")
-            is_cloud_stage = step["stage"] in cloud_stage_order(hybrid, version)
-            if step.get("provider") == "codex" and not is_cloud_stage:
+            cloud_stages = cloud_stage_order(hybrid, version, council_config=council_config)
+            is_cloud_stage = step["stage"] in cloud_stages
+            expected_cloud_provider = (
+                stage_provider_map(hybrid, version, council_config)[step["stage"]]["provider"]
+                if is_cloud_stage else None
+            )
+            if is_cloud_provider(step.get("provider")) and not is_cloud_stage:
                 raise ValueError("This stage does not permit a cloud checkpoint.")
             if is_cloud_stage:
                 reserved = self.connection.execute(
                     "SELECT 1 FROM cloud_attempts WHERE session_id=? AND stage=?", (session_id, step["stage"]),
                 ).fetchone()
-                if reserved is None or step.get("provider") != "codex":
+                if reserved is None or step.get("provider") != expected_cloud_provider:
                     raise ValueError("A cloud checkpoint requires a matching recorded cloud attempt.")
             if not inherit and preset is not None and step.get("skip_reason") == "local_budget":
                 remaining = self._local_usage(session_id)["remaining"]
-                required = _required_preset_local_stages(rerun.get("replacement"), version=version)
+                required = _required_preset_local_stages(
+                    rerun.get("replacement"), version=version, council_config=council_config,
+                )
                 if step["stage"] in required:
-                    name = "Local Only" if preset == "local_only" else "Quick"
+                    name = preset.replace("_", " ").title()
                     raise ValueError(f"A required {name} stage cannot be skipped for local budget.")
                 if remaining is None or remaining > sum(
                     stage not in previous and stage not in inherited_steps for stage in required
@@ -1555,7 +1679,12 @@ class SessionStore:
         session = self.connection.execute(
             "SELECT mode, workflow_version FROM sessions WHERE id=?", (session_id,),
         ).fetchone()
-        if session is None or stage not in cloud_stage_order(session["mode"] == "hybrid", session["workflow_version"]):
+        if session is None:
+            return
+        council_config = self._council_config(session_id)
+        if stage not in cloud_stage_order(
+            session["mode"] == "hybrid", session["workflow_version"], council_config=council_config,
+        ):
             return
         released = self.connection.execute(
             """DELETE FROM cloud_attempts WHERE session_id=? AND stage=?
@@ -1566,6 +1695,21 @@ class SessionStore:
             self._event(session_id, "cloud_not_dispatched", stage)
 
     def recent(self) -> list[dict]:
+        if self.schema_version >= 14:
+            rows = self.connection.execute("""
+                SELECT s.*, c.config AS _council_config
+                FROM sessions AS s
+                LEFT JOIN session_council_configs AS c ON c.session_id=s.id
+                ORDER BY s.rowid DESC LIMIT 50
+            """)
+            result = []
+            for row in rows:
+                item = dict(row)
+                raw_config = item.pop("_council_config")
+                if raw_config is not None:
+                    item["council_config"] = json.loads(raw_config)
+                result.append(item)
+            return result
         return [dict(row) for row in self.connection.execute("SELECT * FROM sessions ORDER BY rowid DESC LIMIT 50")]
 
     def get(self, session_id: str, *, include_evidence=False, execution_revision=None) -> dict | None:
@@ -1623,9 +1767,11 @@ class SessionStore:
             )
         ]
         final = None
+        council_config = self._council_config(session_id)
         if row["status"] == "complete":
             if has_final_verification(row["workflow_version"]):
-                completed_stages(steps, row["mode"] == "hybrid", row["workflow_version"], complete=True)
+                completed_stages(steps, row["mode"] == "hybrid", row["workflow_version"], complete=True,
+                                 council_config=council_config)
             synthesis = next((step for step in steps if step["stage"] == "synthesis"), None)
             if synthesis is None:
                 raise ValueError("The completed session has no synthesis checkpoint.")
@@ -1646,6 +1792,7 @@ class SessionStore:
             final_checkpoint_saved = bool(steps) and steps[-1]["stage"] == "final_verification"
             completed_stages(
                 steps, row["mode"] == "hybrid", row["workflow_version"], complete=final_checkpoint_saved,
+                council_config=council_config,
             )
             if approved is None:
                 raise ValueError("The approved revision for the stored preset is missing.")
@@ -1658,17 +1805,36 @@ class SessionStore:
                     }:
                         raise ValueError("The inherited checkpoint differs from its original.")
             preset_context = _DEFAULT_PRESET_CONTEXT if execution["context"] is None else execution["context"]
+            main_brain = council_config.get("main_brain") if isinstance(council_config, dict) else None
+            custom_recipe = council_config.get("custom") if isinstance(council_config, dict) else None
             report = preset_report(
-                steps, row["task"], approved, context=preset_context, replacement=rerun.get("replacement"), preset=preset,
+                steps, row["task"], approved, context=preset_context, replacement=rerun.get("replacement"),
+                preset=preset, main_brain=main_brain, custom=custom_recipe,
             )
         else:
-            problem_solving = row["workflow_version"] == PROBLEM_SOLVING_WORKFLOW
-            report = findings_report(steps, row["task"], approved, quarantine=problem_solving)
+            configurable = row["workflow_version"] == CONFIGURABLE_COUNCIL_WORKFLOW
+            template = workflow_template(row["workflow_version"], council_config)
+            problem_solving = template == "problem_solving"
+            report = findings_report(
+                steps, row["task"], approved, quarantine=problem_solving or configurable,
+                council_config=council_config,
+            )
             if row["workflow_version"] >= REBUTTAL_WORKFLOW:
-                report.update(rebuttal_report(steps, row["task"], report.get("findings"), hybrid=row["mode"] == "hybrid"))
+                cloud_proposal_stages = (
+                    tuple(
+                        stage for stage in stage_provider_map(row["mode"] == "hybrid", row["workflow_version"], council_config)
+                        if stage.startswith("cloud_proposal:")
+                    ) if configurable else None
+                )
+                report.update(rebuttal_report(
+                    steps, row["task"], report.get("findings"), hybrid=row["mode"] == "hybrid",
+                    cloud_proposal_stages=cloud_proposal_stages,
+                ))
             if has_final_verification(row["workflow_version"]):
-                report.update(verification_report(steps, approved, report.get("findings"),
-                                                  downgrade_invalid_citations=problem_solving))
+                report.update(verification_report(
+                    steps, approved, report.get("findings"),
+                    downgrade_invalid_citations=problem_solving or configurable,
+                ))
         if has_final_verification(row["workflow_version"]) and final_checkpoint_saved and "final_verification" not in report:
             raise ValueError("The completed session has no final verification checkpoint.")
         pinned_catalog = self.connection.execute("""
@@ -1676,8 +1842,9 @@ class SessionStore:
         """, (session_id,)).fetchone() if self.schema_version >= 8 else None
         return {
             **row, "steps": steps, "final": final, "registry": registry,
-            "template": workflow_template(row["workflow_version"]),
+            "template": workflow_template(row["workflow_version"], council_config),
             **({"preset": preset} if preset is not None else {}),
+            **({"council_config": council_config} if council_config is not None else {}),
             "execution": execution,
             "execution_timing": self._execution_timing(session_id, execution["execution_revision"]),
             "agent_catalog_revision": pinned_catalog["catalog_revision"] if pinned_catalog else None,

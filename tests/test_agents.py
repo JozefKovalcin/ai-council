@@ -46,3 +46,16 @@ class AgentCatalogTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "revision changed"):
                 store.agents.replace(2, configured)
             self.assertEqual(store.agents.get(), {"revision": 1, "agents": configured})
+
+    def test_accepts_claude_gemini_and_kimi_profiles(self):
+        with open_store(self.path) as store:
+            configured = store.agents.get()["agents"]
+            updated = [
+                {**configured[0], "provider": "claude", "model": "sonnet"},
+                {**configured[1], "provider": "gemini", "model": "gemini-2.5-pro"},
+                {**configured[2], "provider": "kimi", "model": "kimi-k2.5"},
+                *configured[3:],
+            ]
+            self.assertEqual(store.agents.replace(1, updated), 2)
+            with self.assertRaises(ValueError):
+                store.agents.replace(2, [{**updated[0], "capabilities": ["generate", "stream_text"]}, *updated[1:]])

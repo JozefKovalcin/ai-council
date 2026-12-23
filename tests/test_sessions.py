@@ -28,6 +28,7 @@ class FixtureProvider:
 
 def downgrade_to_v12(connection):
     connection.executescript("""
+        DROP TABLE IF EXISTS session_council_configs;
         ALTER TABLE rerun_drafts RENAME TO rerun_drafts_v13;
         CREATE TABLE rerun_drafts (
             session_id TEXT NOT NULL REFERENCES sessions(id),
@@ -705,6 +706,7 @@ class SessionTests(unittest.TestCase):
         with open_store(path) as store, store.session("task", "fixture", None, hybrid=False) as (session_id, save):
             run_council("task", FixtureProvider("proposal", '{"findings":[]}', "legacy final"), checkpoint=save)
         with closing(sqlite3.connect(path)) as db, db:
+            db.execute("DROP TABLE session_council_configs")
             db.execute("DROP TABLE archived_steps")
             db.execute("DROP TABLE archived_executions")
             db.execute("DROP TABLE rerun_drafts")
@@ -822,3 +824,128 @@ class SessionTests(unittest.TestCase):
                 self.assertEqual(conn.execute("SELECT message FROM unrelated").fetchone()[0], "data")
             finally:
                 conn.close()
+
+    def test_v13_migrates_to_v14_and_v7_session_persists_resumes_and_blocks_ambiguous_cloud(self):
+        from ai_council.workflow import CONFIGURABLE_COUNCIL_WORKFLOW, normalize_council_config
+
+        directory = Path(self.enterContext(TemporaryDirectory(dir=Path.cwd())))
+        v13_path = directory / "v13.db"
+        with open_store(v13_path) as store, store.session("legacy task", "fixture", None, hybrid=False) as (old_id, save):
+            run_council("legacy task", FixtureProvider("proposal", '{"findings":[]}', "legacy final"), checkpoint=save)
+        with closing(sqlite3.connect(v13_path)) as db, db:
+            db.execute("DROP TABLE session_council_configs")
+            db.execute("PRAGMA user_version=13")
+        before = v13_path.read_bytes()
+        with open_history(v13_path) as history:
+            self.assertEqual(history.schema_version, 13)
+            self.assertEqual(history.get(old_id)["final"], "legacy final")
+        self.assertEqual(v13_path.read_bytes(), before)
+
+        config = normalize_council_config(
+            {
+                "template": "master_prompt",
+                "main_brain": {"provider": "claude", "model": "sonnet"},
+                "council_members": [{"provider": "gemini", "model": "gemini-2.5-pro", "role": "proposer"}],
+            },
+            local_model="fixture",
+        )
+        with open_store(v13_path) as store:
+            self.assertEqual(store.schema_version, SCHEMA_VERSION)
+            self.assertEqual(store.get(old_id)["final"], "legacy final")
+            with self.assertRaises(ProviderError):
+                with store.session(
+                    "multi task", "fixture", None, hybrid=True,
+                    workflow_version=CONFIGURABLE_COUNCIL_WORKFLOW, council_config=config,
+                    pin_local_budget=True,
+                ) as (sid, save):
+                    def cloud_fail(stage, provider, model, _effort):
+                        class FailAfterProposal:
+                            def generate(self, prompt, *, format_schema=None):
+                                if stage == "cloud_proposal:gemini":
+                                    return Generation("Gemini proposal.", model, {})
+                                raise ProviderError("Claude interrupted after dispatch.")
+                        return FailAfterProposal()
+
+                    run_council(
+                        "multi task",
+                        FixtureProvider("Local proposal.", '{"findings":[]}'),
+                        None,
+                        lambda _prompt: None,
+                        checkpoint=save,
+                        before_cloud=save.reserve_cloud,
+                        before_local=save.reserve_local,
+                        workflow_version=CONFIGURABLE_COUNCIL_WORKFLOW,
+                        council_config=config,
+                        cloud_factory=cloud_fail,
+                    )
+            saved = store.get(sid)
+            self.assertEqual(saved["status"], "failed")
+            self.assertEqual(saved["council_config"], config)
+            self.assertEqual(store.recent()[0]["council_config"], config)
+            self.assertEqual(saved["cloud_usage"]["attempted_stages"], ["cloud_proposal:gemini", "synthesis"])
+            with self.assertRaisesRegex(ValueError, "without a checkpoint"), store.resume(sid, allow_cloud=True):
+                self.fail("Ambiguous Claude attempt was retried.")
+
+        [backup] = directory.glob(f"v13.before-v13-to-v{SCHEMA_VERSION}-*.sqlite3")
+        with open_history(backup) as history:
+            self.assertEqual(history.schema_version, 13)
+            self.assertEqual(history.get(old_id)["final"], "legacy final")
+
+        v7_resume = directory / "v7-resume.db"
+        with open_store(v7_resume) as store:
+            with self.assertRaises(ProviderError):
+                with store.session(
+                    "resume task", "fixture", None, hybrid=True,
+                    workflow_version=CONFIGURABLE_COUNCIL_WORKFLOW, council_config=config,
+                    pin_local_budget=True,
+                ) as (rid, save):
+                    def cloud_ok(_stage, _provider, model, _effort):
+                        return Generation("Gemini proposal.", model, {})
+
+                    def make_cloud(_stage, _provider, model, _effort):
+                        class Ok:
+                            def generate(self, prompt, *, format_schema=None):
+                                return Generation("Gemini proposal.", model, {})
+                        return Ok()
+
+                    run_council(
+                        "resume task",
+                        FixtureProvider("Local proposal.", ProviderError("Local review stopped.", outcome="failed")),
+                        None,
+                        lambda _prompt: None,
+                        checkpoint=save,
+                        before_cloud=save.reserve_cloud,
+                        before_local=save.reserve_local,
+                        workflow_version=CONFIGURABLE_COUNCIL_WORKFLOW,
+                        council_config=config,
+                        cloud_factory=make_cloud,
+                    )
+            with store.resume(rid, allow_cloud=True) as (active, save):
+                synthesis_text = "Merged final prompt."
+                verification = json.dumps({"assessments": [
+                    {"target_id": "task", "status": "covered", "reason": "Covered.", "quote": synthesis_text},
+                ]})
+
+                def make_synth(_stage, _provider, model, _effort):
+                    class Synth:
+                        def generate(self, prompt, *, format_schema=None):
+                            return Generation(synthesis_text, model, {})
+                    return Synth()
+
+                result = run_council(
+                    "resume task",
+                    FixtureProvider('{"findings":[]}', verification),
+                    None,
+                    lambda _prompt: None,
+                    checkpoint=save,
+                    completed_steps=active["steps"],
+                    before_cloud=save.reserve_cloud,
+                    before_local=save.reserve_local,
+                    workflow_version=CONFIGURABLE_COUNCIL_WORKFLOW,
+                    council_config=active["council_config"],
+                    cloud_factory=make_synth,
+                )
+            self.assertEqual(result["final"], synthesis_text)
+            final_saved = store.get(rid)
+            self.assertEqual(final_saved["status"], "complete")
+            self.assertEqual(final_saved["cloud_usage"]["attempted_stages"], ["cloud_proposal:gemini", "synthesis"])

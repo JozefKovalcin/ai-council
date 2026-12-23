@@ -2,7 +2,9 @@ import json
 import unittest
 
 from ai_council.providers import Generation, ProviderError
-from ai_council.workflow import PROBLEM_SOLVING_WORKFLOW, run_council
+from ai_council.workflow import (
+    CONFIGURABLE_COUNCIL_WORKFLOW, PROBLEM_SOLVING_WORKFLOW, normalize_council_config, run_council,
+)
 
 
 class RecordingProvider:
@@ -87,3 +89,112 @@ class CouncilTests(unittest.TestCase):
         for task in ("  ", "x" * 3001):
             with self.subTest(length=len(task)), self.assertRaises(ValueError):
                 run_council(task, RecordingProvider())
+
+    def test_configurable_council_supports_cloud_main_brain_and_members(self):
+        config = normalize_council_config(
+            {
+                "template": "master_prompt",
+                "main_brain": {"provider": "claude", "model": "sonnet"},
+                "council_members": [
+                    {"provider": "codex", "model": "gpt-6.2-sol", "role": "proposer"},
+                    {"provider": "kimi", "model": "kimi-k2.5", "role": "reviewer"},
+                ],
+            },
+            local_model="gemma4:12b",
+        )
+        synthesis_text = "Standalone prompt combining all validated proposals."
+        verification = json.dumps({"assessments": [
+            {"target_id": "task", "status": "covered", "reason": "Covered.", "quote": synthesis_text},
+        ]})
+        local = RecordingProvider(
+            "Local proposal text.",
+            json.dumps({"findings": [{
+                "category": "assumption", "severity": "minor", "requirement_ids": [],
+                "source": "cloud_proposal:codex", "quote": "Codex proposal text",
+                "summary": "Check assumption.", "recommendation": "Verify assumption.",
+            }]}),
+            synthesis_text,
+        )
+        # No rebuttal call needed because finding targets cloud_proposal:codex; no accepted findings -> revision skipped
+        local = RecordingProvider(
+            "Local proposal text.",
+            json.dumps({"findings": [{
+                "category": "assumption", "severity": "minor", "requirement_ids": [],
+                "source": "cloud_proposal:codex", "quote": "Codex proposal text",
+                "summary": "Check assumption.", "recommendation": "Verify assumption.",
+            }]}),
+            verification,
+        )
+        cloud_calls = []
+
+        def cloud_factory(stage, provider, model, _effort):
+            class Fake:
+                def generate(self, prompt, *, format_schema=None):
+                    cloud_calls.append((stage, provider, model, format_schema is not None))
+                    if stage == "cloud_proposal:codex":
+                        return Generation("Codex proposal text.", model, {"output_tokens": 5})
+                    if stage == "cloud_review:kimi":
+                        return Generation('{"findings":[]}', model, {"output_tokens": 3})
+                    return Generation(synthesis_text, model, {"output_tokens": 12})
+            return Fake()
+
+        previews = []
+        result = run_council(
+            "Build an offline CSV tool.", local, None, previews.append,
+            workflow_version=CONFIGURABLE_COUNCIL_WORKFLOW, council_config=config,
+            cloud_factory=cloud_factory,
+        )
+        self.assertEqual(result["final"], synthesis_text)
+        self.assertEqual(len(previews), 3)
+        self.assertEqual([c[:3] for c in cloud_calls], [
+            ("cloud_proposal:codex", "codex", "gpt-6.2-sol"),
+            ("cloud_review:kimi", "kimi", "kimi-k2.5"),
+            ("synthesis", "claude", "sonnet"),
+        ])
+        self.assertEqual([step["stage"] for step in result["steps"]], [
+            "ollama_proposal", "cloud_proposal:codex", "cross_examination", "cloud_review:kimi",
+            "rebuttal", "revision", "synthesis", "final_verification",
+        ])
+        self.assertEqual(result["rebuttals"][0]["proposal_author"], "codex")
+        self.assertEqual(result["rebuttals"][0]["decision"], "unresolved")
+
+    def test_five_specialized_templates_enforce_distinct_objectives_and_export_headings(self):
+        from ai_council.exports import render_export
+        from ai_council.workflow import WORKFLOW_TEMPLATES
+
+        expected_phrases = {
+            "prompt_improvement": ("ambiguity", "change summary", "Improved prompt"),
+            "architecture_design": ("architectural alternatives", "Architecture Decision Records", "Architecture design"),
+            "implementation_planning": ("dependency-aware", "milestones", "Implementation plan"),
+            "code_review": ("read-only code review", "severity", "Code review report"),
+            "research_analysis": ("Never claim web research", "model knowledge", "Research analysis"),
+        }
+        for template, (proposal_phrase, synthesis_phrase, heading) in expected_phrases.items():
+            with self.subTest(template=template):
+                cfg = normalize_council_config(
+                    {"template": template, "main_brain": {"provider": "ollama", "model": "fixture"}},
+                    local_model="fixture",
+                )
+                output = f"{heading} result text."
+                verification = json.dumps({"assessments": [
+                    {"target_id": "task", "status": "covered", "reason": "ok", "quote": output},
+                ]})
+                local = RecordingProvider("draft", '{"findings":[]}', output, verification)
+                result = run_council(
+                    "Analyze the supplied specification.", local,
+                    workflow_version=CONFIGURABLE_COUNCIL_WORKFLOW, council_config=cfg,
+                )
+                self.assertIn(proposal_phrase.casefold(), local.prompts[0]["instructions"].casefold())
+                self.assertIn(synthesis_phrase.casefold(), local.prompts[2]["instructions"].casefold())
+                self.assertEqual(result["template"], template)
+                self.assertEqual(WORKFLOW_TEMPLATES[template]["output_heading"], heading)
+                rendered = render_export({
+                    "id": "a" * 32, "task": "t", "mode": "local", "status": "complete", "created_at": "now",
+                    "workflow_version": CONFIGURABLE_COUNCIL_WORKFLOW, "local_model": "fixture", "codex_model": None,
+                    "requirements_revision": None, "requirement_history": [], "stale_stages": [], "final": output,
+                    "template": template, "steps": result["steps"], "findings": [], "rebuttals": [],
+                    "debate_summary": {}, "unresolved_disagreements": [], "unresolved_assumptions": [],
+                    "final_verification": result["final_verification"], "evidence_report": None,
+                    "cloud_usage": None, "local_usage": None,
+                }, "markdown")
+                self.assertIn(f"## {heading}", rendered)

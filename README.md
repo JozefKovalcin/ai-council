@@ -7,7 +7,7 @@
 ![React 19](https://img.shields.io/badge/React_19-TypeScript-61DAFB?logo=react&logoColor=0B132B)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 
-**AI Council** is a local-first deliberation engine and web workspace for turning complex engineering tasks into verified implementation prompts. Instead of trusting a single unverified model pass, AI Council orchestrates **independent proposals, schema-validated cross-examination, author rebuttal, targeted revision, synthesis, and requirement coverage verification** across local **Ollama** models and optional **Codex** cloud runs.
+**AI Council** is a local-first deliberation engine and web workspace for turning complex engineering tasks into verified implementation prompts and structured reviews. It orchestrates **independent proposals, schema-validated cross-examination, author rebuttal, targeted revision, synthesis, and requirement coverage verification** across local **Ollama** models and optional subscription-authenticated cloud CLIs (**Codex `0.172.0`/`0.177.4`**, **Gemini CLI `0.74.1`**, and optional **Claude** / **Kimi** CLIs — zero API keys required).
 
 <p align="center">
   <img src="docs/assets/session-detail.png" alt="AI Council session detail showing synthesized prompt, requirement coverage, and saved stages" width="100%" />
@@ -24,8 +24,9 @@
 - **Deterministic 6-Stage Deliberation State Machine:** Every completed stage commits immediately to local SQLite (`.council-local/council.sqlite3`). Pause and recovery reuse valid checkpoints. Unmatched cloud attempts block automatic redispatch.
 - **Anti-Hallucination Citation Guards:** Cross-examination findings, rebuttals, and final coverage assessments are validated against strict JSON schemas, reject duplicate JSON keys, and require **contiguous verbatim quotes** from the task or proposals before a checkpoint is accepted.
 - **Versioned Requirements & SHA-256 File Evidence:** Extract or author structured requirements (`R001`, `R002`, ...) with immutable revisions, stale-stage detection, and project-local file evidence backed by full-file SHA-256 drift checks.
-- **Local and cloud routing:** Runs locally against loopback Ollama by default. Hybrid use requires `--allow-cloud` in the CLI or approval of each exact payload in the browser. Both paths use the two-attempt SQLite ledger and run Codex in a read-only sandbox with tool features disabled.
-- **Loopback Web Workspace with Live SSE & Safe Cancellation:** Built with FastAPI, React 19, TypeScript, and Tailwind CSS v4. Shares the CLI's cross-process GPU workload lock, streams provisional stage output over Server-Sent Events, and serializes cancellation at checkpoint boundaries.
+- **Local and multi-provider cloud routing:** Runs locally against loopback Ollama by default. Optionally choose **Codex**, **Claude**, **Gemini**, or **Kimi** as **Main Brain** or add paid subscription CLIs as council members (no API keys; allowlisted CLI environment). Hybrid use requires `--allow-cloud` in the CLI or approval of each exact payload in the browser, backed by the durable SQLite dispatch ledger and isolated read-only/text-only execution.
+- **All 7 workflow templates, executable presets & Workflow Editor:** Covers `Master Prompt Engineering`, `General Problem Solving`, `Prompt Improvement`, `Architecture Design`, `Implementation Planning`, `Code Review`, and `Research and Analysis`, plus `Local Only`, `Quick`, `Balanced`, `Deep`, `Technical`, and `Custom` DAG workflows (`#workflows`).
+- **Loopback Web Workspace with Benchmarking & Diagnostics:** Built with FastAPI, React 19, TypeScript, and Tailwind CSS v4. Includes **Benchmarking** (`#benchmarks`) for reproducible A–E blinded human evaluation, **Diagnostics** (`#diagnostics`) for redacted health and security posture, live SSE streaming, and safe checkpoint cancellation.
 - **Production AI Platform Layer:** Ships a multi-stage `Dockerfile` and 1-command `docker-compose.yml` (`mock-ollama` + `ai-council` + Prometheus + Grafana), AI-specific `/metrics` (TTFT, tokens/s, 6-stage pipeline latency, guardrail failure rates, local/cloud routing ratio, estimated USD cost, budget utilization, HTTP RED) with optional OpenTelemetry tracing, an automated PR LLM evals regression gate (`.github/workflows/evals.yml`), hardened Kubernetes Kustomize overlays, and an OpenTofu IaC module.
 
 ---
@@ -41,7 +42,7 @@ flowchart LR
     E --> F["6. Coverage Verification & SHA-256 Evidence"]
 ```
 
-For deep details on SQLite schema migrations, grounding invariants, and concurrency controls, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [SECURITY.md](SECURITY.md).
+For deep details on SQLite schema migrations, grounding invariants, and concurrency controls, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/USER_GUIDE.md](docs/USER_GUIDE.md), [docs/PROVIDERS.md](docs/PROVIDERS.md), [docs/SECURITY.md](docs/SECURITY.md), [docs/TESTING.md](docs/TESTING.md), [docs/KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md), and [SECURITY.md](SECURITY.md).
 
 ---
 
@@ -74,7 +75,10 @@ Open **`http://127.0.0.1:8765/`** in your browser:
 - After a recorded failure in the original **Local Only** execution, open **Replace failed agent** and choose a different installed Ollama model. The successor reuses eligible saved stages and applies the replacement from the failed stage onward for that agent. It uses the same session call budget.
 - Open a completed session and use **Export session** to download Markdown, plain text, or JSON. The report includes the saved stages, requirements revisions, findings, coverage, evidence references, and recorded usage. **Copy prompt** copies the final prompt by itself.
 
-For a hybrid run, sign in to the installed Codex CLI with ChatGPT and choose **Hybrid with Codex**. The browser pauses at each Codex stage and displays the exact JSON for that request. Select **Approve and send to Codex** only for the payload you want to send. The first request contains the task and proposal instructions. The synthesis request can also contain generated proposals, findings, and rebuttals. Approvals expire after two minutes. Cancelling leaves completed stages available. A request already sent to Codex can finish before the session stops.
+- **Benchmarking (`#benchmarks`):** Create reproducible **A–E comparisons** on the 12 bilingual (`en`/`sk`) `quality-v1` fixtures, run local-only **Arm E**, keep cloud arms A–D visibly `pending authorization`, score outputs deterministically, evaluate **blinded candidates** with human ratings/notes/preferred choice, and click **Reveal models & metrics** to inspect arm identities, latency, call counts, and limitations.
+- **Diagnostics (`#diagnostics`):** Inspect redacted runtime health, security boundaries, discovery/versions for all 5 providers, SQLite schema version, active/recent sessions, installed/resident models, and host hardware.
+
+For a hybrid run, sign in to the installed Codex CLI (`0.172.0` or `0.177.4` with ChatGPT — live verified) or Gemini CLI (`0.74.1` — requires a Google Cloud / Enterprise account with `GOOGLE_CLOUD_PROJECT`; individual accounts were sunset upstream by Google) and choose your **Main Brain** or optional council members. The browser pauses at each cloud stage and displays the exact JSON for that request, destination, provider, and model. Select **Approve and send to \<Provider\>** only for the payload you want to send. Approvals expire after two minutes. Cancelling leaves completed stages available. A request already sent can finish before the session stops.
 
 ---
 
@@ -183,21 +187,21 @@ python -m ai_council benchmark --model 'gemma4:12b' --model 'qwen3.5:9b'
 
 ```powershell
 # 1. Core CLI & SQLite state-machine unit suite (stdlib only)
-python -m unittest discover -s tests -v
+.\.venv\Scripts\python.exe -m unittest discover -s tests -q
 
-# 2. FastAPI & SSE cancellation suite
-.\.venv\Scripts\python.exe -m unittest discover -s tests/web -v
+# 2. FastAPI, security headers & SSE cancellation suite
+.\.venv\Scripts\python.exe -m unittest discover -s tests/web -q
 
 # 3. Platform observability, mock Ollama, evals & manifest tests
-.\.venv\Scripts\python.exe -m unittest discover -s tests/platform -v
-python evals/run_evals.py
+.\.venv\Scripts\python.exe -m unittest discover -s tests/platform -q
+.\.venv\Scripts\python.exe evals/run_evals.py
 
-# 4. Frontend TypeScript check, Vite build & Chrome Playwright E2E suite
+# 4. Frontend TypeScript check, Vite build & Chrome Playwright E2E suite (28 scenarios)
 npm --prefix web run build
-$env:NO_PROXY = "127.0.0.1,localhost"
-$env:PATH = (Resolve-Path .venv/Scripts).Path + [IO.Path]::PathSeparator + $env:PATH
-npm --prefix web test
+# See docs/TESTING.md for the Windows PowerShell 5.1 Playwright harness command (-UseBasicParsing).
 ```
+
+See [docs/TESTING.md](docs/TESTING.md) for the exact offline vs. live provider verification breakdown and PowerShell 5.1 reproduction commands.
 
 ---
 

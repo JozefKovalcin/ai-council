@@ -81,3 +81,17 @@ class ModelApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 503)
         self.assertNotIn("private diagnostic", response.text)
         self.manager.smoke.assert_called_once_with(MODEL)
+
+    def test_capacity_endpoint_validates_context_and_forwards_query(self):
+        self.manager.capacity.return_value = {"model": MODEL, "context": 16384, "status": "fits"}
+        self.assertEqual(
+            self.client.get(URL + "/capacity", params={"model": MODEL, "context": 9999}).status_code, 422,
+        )
+        self.assertEqual(
+            self.client.get(URL + "/capacity", params={"model": MODEL, "context": 16384},
+                            headers={"Sec-Fetch-Site": "cross-site"}).status_code, 403,
+        )
+        response = self.client.get(URL + "/capacity", params={"model": MODEL, "context": 16384})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["status"], "fits")
+        self.manager.capacity.assert_called_once_with(MODEL, 16384)

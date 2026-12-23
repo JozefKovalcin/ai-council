@@ -184,3 +184,17 @@ class ModelManagerTests(unittest.TestCase):
             self.assertEqual(remove[:2], ("DELETE", "/api/delete"))
             self.assertEqual(json.loads(remove[2]), {"model": MODEL})
             self.assertEqual(connect.call_args.args, ("127.0.0.1", 11434))
+
+    def test_inventory_lists_all_supported_cloud_providers_and_fast_fails_missing_cli(self):
+        from ai_council.providers import CLOUD_PROVIDERS
+
+        with patch("ai_council.model_management.check_cloud_provider_health",
+                   side_effect=ProviderError("not installed", code="provider_unavailable")):
+            result = self.manager.inventory()
+        ids = [entry["id"] for entry in result["providers"]]
+        self.assertEqual(ids, ["ollama", *CLOUD_PROVIDERS])
+        by_id = {entry["id"]: entry for entry in result["providers"]}
+        self.assertEqual(by_id["codex"]["status"], "available")
+        for pid in ("claude", "gemini", "kimi"):
+            self.assertEqual(by_id[pid]["status"], "provider_unavailable")
+            self.assertTrue(by_id[pid]["models"])

@@ -182,6 +182,21 @@ summary { cursor: pointer; padding: .5rem 0; }
 .rerun-results { margin-top: .8rem; }
 .rerun-results ul { list-style: disc; padding-inline-start: 1.25rem; margin-top: .35rem; }
 .rerun-preview > .button { margin-top: .75rem; }
+.table-scroll { overflow-x: auto; margin-top: .5rem; }
+.benchmark-table { width: 100%; border-collapse: collapse; font-size: .87rem; }
+.benchmark-table th, .benchmark-table td { text-align: left; padding: .48rem .65rem; border-top: 1px solid var(--line); vertical-align: top; }
+.benchmark-table th { color: var(--muted); font-weight: 650; border-top: 0; }
+.benchmark-blind-panel { margin-top: 1.25rem; display: grid; gap: .85rem; }
+.benchmark-rubric ul { list-style: disc; padding-inline-start: 1.25rem; margin-top: .3rem; font-size: .88rem; }
+.benchmark-candidate { margin-bottom: .4rem; }
+.benchmark-metrics { margin-top: .75rem; }
+.benchmark-limitations { list-style: disc; padding-inline-start: 1.25rem; margin-bottom: .5rem; }
+.benchmark-review-form { display: grid; gap: .65rem; margin-top: .75rem; border-top: 1px solid var(--line); padding-top: .75rem; }
+.benchmark-scores-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .6rem; }
+.benchmark-review-form label { display: grid; gap: .25rem; font-size: .86rem; font-weight: 600; }
+.benchmark-review-form select, .benchmark-review-form textarea { background: var(--page); border: 1px solid var(--control-line); border-radius: .35rem; padding: .4rem .55rem; width: 100%; }
+.benchmark-review-actions { align-items: center; justify-content: space-between; }
+.checkbox-inline { display: inline-flex !important; align-items: center; gap: .45rem; font-weight: 500; }
 
 @media (max-width: 720px) {
   .workspace { grid-template-columns: minmax(0, 1fr); }
@@ -189,4 +204,5 @@ summary { cursor: pointer; padding: .5rem 0; }
   .history nav { max-height: 17rem; overflow-y: auto; padding: .25rem; }
   .detail { scroll-margin-top: .5rem; min-height: 40vh; }
   .form-fields { grid-template-columns: minmax(0, 1fr); }
+  .benchmark-scores-grid { grid-template-columns: minmax(0, 1fr); }
 }

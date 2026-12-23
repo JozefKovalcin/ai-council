@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react'
 import { CloudReview } from './CloudReview'
+import { providerLabels, type ProviderId } from './history'
 
 type Preview = {
   stage: string | null
-  provider: 'ollama' | 'codex' | null
+  provider: ProviderId | null
   model: string | null
   text: string
   elapsed_seconds: number
@@ -73,7 +74,7 @@ export function LiveProgress({ id, executionRevision, stageLabel, pausing: saved
           {cancelling ? 'Cancellation requested.' : (pausing ? 'Pausing at the next saved stage.' : (stage ? stageLabel(stage) : 'Session in progress.'))}
         </p>
         {preview?.provider && preview.model && !cancelling && (
-          <p className="form-note">{preview.provider === 'codex' ? 'Codex' : 'Ollama'} · {preview.model}</p>
+          <p className="form-note">{providerLabels[preview.provider] ?? preview.provider} · {preview.model}</p>
         )}
         {preview && <p className="form-note">Elapsed {preview.elapsed_seconds} s</p>}
         {preview?.cloud_review && stage && !cancelling && !pausing && (

@@ -191,6 +191,7 @@ class EvidenceTests(unittest.TestCase):
         with sqlite3.connect(self.database) as conn:
             previous = conn.execute("SELECT * FROM requirement_versions").fetchall()
             conn.executescript("""
+                DROP TABLE session_council_configs;
                 DROP TABLE archived_steps;
                 DROP TABLE archived_executions;
                 DROP TABLE rerun_drafts;

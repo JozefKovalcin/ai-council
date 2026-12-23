@@ -9,15 +9,23 @@ from threading import Condition, Event, Lock, Thread
 from time import monotonic
 from uuid import uuid4
 
+from .capacity import assess_capacity, is_oom_error, select_smaller_fallback
 from .local_model_schedule import local_model_session
+from .model_management import hardware_inventory
 from .preset_run import preset_plan, preset_seconds_remaining, preset_stage_key, run_local_preset
 from .project_context import ContextSelectionError
-from .providers import CODEX_DEFAULT_MODEL, MAX_GENERATION_BYTES, Codex, Ollama, ProviderError
+from .providers import (
+    CODEX_DEFAULT_MODEL, MAX_GENERATION_BYTES, Codex, Ollama, ProviderError,
+    cloud_provider_destination, create_cloud_provider, is_cloud_provider,
+)
 from .sessions import (
     SCHEMA_VERSION, CloudApprovalExpired, CloudDispatchCancelled, LocalBudgetExhausted, SessionCancelled, SessionPaused,
     SessionStateWriteError, open_history, open_store,
 )
-from .workflow import LATEST_WORKFLOW, cloud_stage_order, run_council, stage_order, workflow_preset
+from .workflow import (
+    CONFIGURABLE_COUNCIL_WORKFLOW, LATEST_WORKFLOW, cloud_stage_order, council_uses_cloud,
+    normalize_council_config, run_council, stage_order, stage_provider_map, workflow_preset,
+)
 from .workload import WorkloadBusy, local_workload, workspace_workload
 
 
@@ -47,12 +55,17 @@ class CloudPreview:
     stage: str
     prompt: str
     deadline: float
+    provider: str = "codex"
+    model: str = CODEX_DEFAULT_MODEL
+    destination: str = "Codex via ChatGPT"
+    reasoning_effort: str | None = None
     approved: bool = False
 
 
 class LiveRun:
     def __init__(self, session_id, *, pause_at_boundary=None, terminal_stage=_TERMINAL_STAGE,
-                 codex_model=CODEX_DEFAULT_MODEL, codex_effort=None, execution_revision=1, cloud_stages=()):
+                 codex_model=CODEX_DEFAULT_MODEL, codex_effort=None, execution_revision=1, cloud_stages=(),
+                 stage_providers=None):
         self.id = session_id
         self.execution_revision = execution_revision
         self.lock = Condition()
@@ -72,6 +85,7 @@ class LiveRun:
         self.codex_model = codex_model
         self.codex_effort = codex_effort
         self.cloud_stages = cloud_stages
+        self.stage_providers = stage_providers or {}
 
     def snapshot(self):
         with self.lock:
@@ -121,7 +135,8 @@ class LiveRun:
                 "id": preview.id, "stage": preview.stage, "prompt": preview.prompt,
                 "attempt": self.cloud_stages.index(preview.stage) + 1, "limit": len(self.cloud_stages),
                 "expires_after_seconds": ceil(preview.deadline - self.started),
-                "model": self.codex_model, "reasoning_effort": self.codex_effort,
+                "provider": preview.provider, "destination": preview.destination,
+                "model": preview.model, "reasoning_effort": preview.reasoning_effort,
             }
 
     def approve_cloud(self, preview_id):
@@ -160,19 +175,31 @@ class LiveRun:
     def _expire_cloud(self):
         self.cloud_preview = None
         self.cancellable = False
-        raise CloudApprovalExpired(self.stage)
+        raise CloudApprovalExpired(self.stage, provider=self.provider if is_cloud_provider(self.provider) else "codex")
 
     def await_cloud(self, prompt, *, dispatch_deadline=None):
         if len(prompt.encode("utf-8")) > _CLOUD_PROMPT_LIMIT:
-            raise ProviderError("The Codex payload exceeds the browser preview limit.")
+            raise ProviderError("The cloud payload exceeds the browser preview limit.")
         with self.lock:
             self._cloud_boundary()
             if self.stage not in self.cloud_stages or self.cloud_preview is not None:
-                raise ValueError("This stage is not ready for a Codex preview.")
+                raise ValueError("This stage is not ready for a cloud preview.")
             deadline = monotonic() + CLOUD_APPROVAL_SECONDS
             if dispatch_deadline is not None:
                 deadline = min(deadline, dispatch_deadline)
-            preview = CloudPreview(uuid4().hex, self.stage, prompt, deadline)
+            info = self.stage_providers.get(self.stage) or {}
+            provider = info.get("provider") if is_cloud_provider(info.get("provider")) else (
+                self.provider if is_cloud_provider(self.provider) else "codex"
+            )
+            model = info.get("model") or self.model or self.codex_model
+            effort = info.get("reasoning_effort") if provider in ("codex",) and info else (
+                self.codex_effort if provider == "codex" else None
+            )
+            preview = CloudPreview(
+                uuid4().hex, self.stage, prompt, deadline,
+                provider=provider, model=model, destination=cloud_provider_destination(provider),
+                reasoning_effort=effort,
+            )
             self.cloud_preview = preview
             while not preview.approved:
                 if self.pausing:
@@ -237,7 +264,7 @@ class LiveRun:
 
     def checkpoint(self, save, step):
         with self.lock:
-            if step.get("provider") != "codex":
+            if not is_cloud_provider(step.get("provider")):
                 self._check_cancelled()
             else:
                 self.cloud_deadline = None
@@ -266,16 +293,33 @@ class LiveRun:
 
 
 class LocalRuns:
-    def __init__(self, database, ollama, codex=None):
+    def __init__(self, database, ollama, codex=None, cloud_providers=None):
         self.database = database
         self.lock_path = database.with_suffix(".lock")
         self.ollama = ollama
         self.codex = codex
+        self.cloud_providers = dict(cloud_providers) if cloud_providers is not None else {}
+        if codex is not None and "codex" not in self.cloud_providers:
+            self.cloud_providers["codex"] = codex
         self.slot = Lock()
         self.stopping = Event()
         self._active_lock = Lock()
         self._active = None
         self._recovery_needed = None
+
+    def _build_cloud_client(self, provider, check_cancelled, *, model=None, timeout=DEFAULT_PROVIDER_TIMEOUT,
+                            reasoning_effort=None):
+        factory = self.cloud_providers.get(provider)
+        if factory is not None:
+            if provider == "codex" and model == CODEX_DEFAULT_MODEL and reasoning_effort is None and (
+                timeout == DEFAULT_PROVIDER_TIMEOUT
+            ):
+                return factory(check_cancelled)
+            return factory(check_cancelled, model=model, timeout=timeout, reasoning_effort=reasoning_effort)
+        return create_cloud_provider(
+            provider, model=model, timeout=timeout, reasoning_effort=reasoning_effort,
+            check_cancelled=check_cancelled, launch_guard=check_cancelled,
+        )
 
     def active(self, session_id):
         with self._active_lock:
@@ -305,9 +349,10 @@ class LocalRuns:
             log.warning("Could not reconcile interrupted local sessions.")
 
     def start(self, task, model, context, *, hybrid=False, prepared_id=None, revision=None,
-              context_snapshot_id=None, workflow_version=LATEST_WORKFLOW) -> Future[str]:
+              context_snapshot_id=None, workflow_version=LATEST_WORKFLOW, council_config=None,
+              allow_smaller_fallback=False) -> Future[str]:
         return self._submit(self._start, task, model, context, hybrid, prepared_id, revision, context_snapshot_id,
-                            workflow_version)
+                            workflow_version, council_config, allow_smaller_fallback)
 
     def resume(self, session_id, *, state_revision, execution_revision) -> Future[str]:
         return self._submit(self._resume, session_id, state_revision, execution_revision)
@@ -396,32 +441,83 @@ class LocalRuns:
             if startup_error is not None:
                 ready.set_exception(startup_error)
 
-    def _start(self, ready, task, model, context, hybrid, prepared_id, revision, context_snapshot_id, workflow_version):
+    def _start(self, ready, task, model, context, hybrid, prepared_id, revision, context_snapshot_id,
+               workflow_version, council_config, allow_smaller_fallback=False):
         preset = workflow_preset(workflow_version)
-        if preset is not None:
-            name = "Local Only" if preset == "local_only" else "Quick"
-            if hybrid != (preset == "quick") or any(
+        codex_model = None
+        if preset == "custom":
+            custom_recipe = council_config.get("custom") if isinstance(council_config, dict) else None
+            if custom_recipe is None or any(
+                value is not None for value in (model, prepared_id, revision, context_snapshot_id)
+            ):
+                raise ValueError("Start a custom workflow with a valid recipe and task.")
+            plan = preset_plan(preset="custom", custom=custom_recipe)
+            hybrid = plan.planned_cloud_calls > 0
+            self._check_preset_models(plan)
+            model = next((stage.model for stage in plan.stages if stage.provider == "ollama"), plan.stages[0].model)
+            context = max(stage.context_budget for stage in plan.stages)
+            if hybrid:
+                synthesis = next(stage for stage in plan.stages if stage.node == "synthesis")
+                codex_model = (
+                    synthesis.model if synthesis.provider == "codex"
+                    else f"{synthesis.provider}:{synthesis.model}"
+                )
+        elif preset is not None:
+            name = preset.replace("_", " ").title()
+            if hybrid != (preset != "local_only") or any(
                 value is not None for value in (model, prepared_id, revision, context_snapshot_id)
             ):
                 raise ValueError(f"Start {name} with its fixed models, the task and a supported context.")
-            plan = preset_plan(context if context is not None else 8192, preset=preset)
+            if preset == "local_only" and council_config is not None:
+                raise ValueError("Start Local Only with its fixed models, the task and a supported context.")
+            main_brain = council_config.get("main_brain") if isinstance(council_config, dict) else None
+            plan = preset_plan(context if context is not None else 8192, preset=preset, main_brain=main_brain)
             self._check_preset_models(plan)
             model = plan.stages[0].model
             context = plan.stages[0].context_budget
-        elif model not in self.models():
-            raise UnknownLocalModel()
+            if hybrid:
+                synthesis = next(stage for stage in plan.stages if stage.node == "synthesis")
+                codex_model = (
+                    synthesis.model if synthesis.provider == "codex"
+                    else f"{synthesis.provider}:{synthesis.model}"
+                )
+        else:
+            installed = set(self.models())
+            if model not in installed:
+                raise UnknownLocalModel()
+            if allow_smaller_fallback:
+                raw_models = self.ollama(timeout=5).models()
+                hw = hardware_inventory()
+                assessment = assess_capacity(model, context, installed_models=raw_models, hardware=hw)
+                if assessment["status"] == "exceeds_capacity":
+                    fallback = select_smaller_fallback(model, context, installed_models=raw_models, hardware=hw)
+                    if fallback is None:
+                        raise ValueError(
+                            f"{model} exceeds host memory at {context} tokens and no smaller model fits."
+                        )
+                    log.info("Opt-in capacity fallback switched %s -> %s at %d tokens.", model, fallback, context)
+                    model = fallback
+            if workflow_version == CONFIGURABLE_COUNCIL_WORKFLOW:
+                council_config = normalize_council_config(council_config, local_model=model)
+                hybrid = council_uses_cloud(council_config)
+                brain = council_config["main_brain"]
+                if brain["provider"] == "ollama" and brain["model"] not in installed:
+                    raise UnknownLocalModel(f"Install required Ollama model: {brain['model']}.")
         if self.stopping.is_set():
             raise RuntimeError("The web service is stopping.")
         with open_store(self.database) as store:
             store.mark_interrupted()
             try:
+                if codex_model is None and hybrid and workflow_version != CONFIGURABLE_COUNCIL_WORKFLOW:
+                    codex_model = CODEX_DEFAULT_MODEL
                 with store.session(
-                    task, model, CODEX_DEFAULT_MODEL if hybrid else None, hybrid=hybrid, workflow_version=workflow_version,
+                    task, model, codex_model, hybrid=hybrid, workflow_version=workflow_version,
                     context=context, timeout=DEFAULT_PROVIDER_TIMEOUT, prepared_id=prepared_id, revision=revision,
-                    context_snapshot_id=context_snapshot_id, pin_local_budget=True,
+                    context_snapshot_id=context_snapshot_id, pin_local_budget=True, council_config=council_config,
                 ) as (session_id, save):
                     self._execute(ready, session_id, save, store.get(session_id),
-                                  project_context=store.context_for_session(session_id))
+                                  project_context=store.context_for_session(session_id),
+                                  allow_smaller_fallback=allow_smaller_fallback)
             except ContextSelectionError:
                 raise
             except ValueError:
@@ -443,11 +539,18 @@ class LocalRuns:
                 preset = workflow_preset(saved["workflow_version"])
                 if preset is not None:
                     started_at = saved.get("rerun_started_at") or saved["created_at"]
-                    if preset_seconds_remaining(started_at, preset=preset) <= 0:
-                        name = "Local Only" if preset == "local_only" else "Quick"
+                    main_brain = (saved.get("council_config") or {}).get("main_brain")
+                    custom_recipe = (saved.get("council_config") or {}).get("custom")
+                    if preset_seconds_remaining(
+                        started_at, preset=preset, main_brain=main_brain, custom=custom_recipe,
+                    ) <= 0:
+                        name = preset.replace("_", " ").title()
                         raise ResumeConflict(f"The {name} session time limit expired. Start a new session.")
                     reusable = set(saved.get("inherited_steps", ())) | {step["stage"] for step in saved["steps"]}
-                    plan = preset_plan(execution["context"], replacement=saved.get("replacement"), preset=preset)
+                    plan = preset_plan(
+                        execution["context"], replacement=saved.get("replacement"),
+                        preset=preset, main_brain=main_brain, custom=custom_recipe,
+                    )
                     self._check_preset_models(plan, excluded_stages=reusable)
                 if saved["status"] in {"running", "pausing"}:
                     # The workload lock proves the previous worker is absent.
@@ -507,18 +610,22 @@ class LocalRuns:
                 raise
             raise ResumeConflict(str(error)) from None
 
-    def _execute(self, ready, session_id, save, saved, *, project_context):
+    def _execute(self, ready, session_id, save, saved, *, project_context, allow_smaller_fallback=False):
         hybrid = saved["mode"] == "hybrid"
         version = saved["workflow_version"]
+        council_config = saved.get("council_config")
         preset = workflow_preset(version)
-        cloud_stages = cloud_stage_order(hybrid, version)
+        cloud_stages = cloud_stage_order(hybrid, version, council_config=council_config)
+        stage_providers = stage_provider_map(hybrid, version, council_config)
         execution = saved["execution"]
         timeout = execution["timeout"] if execution["timeout"] is not None else DEFAULT_PROVIDER_TIMEOUT
         codex_model = saved["codex_model"] or CODEX_DEFAULT_MODEL
         effort = (saved["cloud_usage"] or {}).get("codex_effort")
         live = LiveRun(session_id, pause_at_boundary=save.pause_at_boundary,
-                       terminal_stage=stage_order(hybrid, version)[-1], codex_model=codex_model,
-                       codex_effort=effort, execution_revision=execution["execution_revision"], cloud_stages=cloud_stages)
+                       terminal_stage=stage_order(hybrid, version, council_config=council_config)[-1],
+                       codex_model=codex_model, codex_effort=effort,
+                       execution_revision=execution["execution_revision"], cloud_stages=cloud_stages,
+                       stage_providers=stage_providers)
         with self._active_lock:
             self._active = live
             if self._recovery_needed == session_id:
@@ -534,9 +641,11 @@ class LocalRuns:
             live.reserve_cloud(stage, save.reserve_cloud)
 
         def begin(stage):
+            info = stage_providers.get(stage) or {}
             use_cloud = stage in cloud_stages
-            live.begin(stage, provider="codex" if use_cloud else "ollama",
-                       model=codex_model if use_cloud else saved["local_model"])
+            provider = info.get("provider") or ("codex" if use_cloud else "ollama")
+            model_name = info.get("model") or (codex_model if use_cloud else saved["local_model"])
+            live.begin(stage, provider=provider, model=model_name)
 
         try:
             if self.stopping.is_set():
@@ -545,9 +654,17 @@ class LocalRuns:
                 self._execute_preset(saved, live, save, save_at_boundary, project_context, preset=preset)
                 return
             cloud = None
+            cloud_factory = None
             completed = {step["stage"] for step in saved["steps"]}
             cloud_pending = any(stage not in completed for stage in cloud_stages)
-            if cloud_pending:
+            if version == CONFIGURABLE_COUNCIL_WORKFLOW:
+                if cloud_pending:
+                    def cloud_factory(_stage, provider, model_name, reasoning_effort):
+                        return self._build_cloud_client(
+                            provider, live.check_cloud_allowed, model=model_name, timeout=timeout,
+                            reasoning_effort=reasoning_effort,
+                        )
+            elif cloud_pending:
                 if codex_model != CODEX_DEFAULT_MODEL or effort is not None or timeout != DEFAULT_PROVIDER_TIMEOUT:
                     cloud = self.codex(live.check_cloud_allowed, model=codex_model, timeout=timeout,
                                        reasoning_effort=effort)
@@ -556,15 +673,84 @@ class LocalRuns:
             registry = saved["registry"]
             local = self.ollama(saved["local_model"], timeout=timeout, context=execution["context"],
                                 check_cancelled=live.check_cancelled)
-            with local_model_session(local, defer_residency=True) as scheduled:
+            with ExitStack() as residency:
+                scheduled = residency.enter_context(local_model_session(local, defer_residency=True))
+                current_local = [saved["local_model"], scheduled]
+
+                def local_factory(_stage, model_name):
+                    target = model_name or saved["local_model"]
+                    if target != current_local[0]:
+                        residency.close()
+                        next_client = self.ollama(
+                            target, timeout=timeout, context=execution["context"],
+                            check_cancelled=live.check_cancelled,
+                        )
+                        next_scheduled = residency.enter_context(
+                            local_model_session(next_client, defer_residency=True),
+                        )
+                        current_local[0] = target
+                        current_local[1] = next_scheduled
+                    return current_local[1]
+
+                class _FallbackLocal:
+                    def __init__(self, inner_runs, active_live):
+                        self._runs = inner_runs
+                        self._live = active_live
+                        self._tried = set()
+
+                    @property
+                    def model(self):
+                        return current_local[0]
+
+                    def generate(self, prompt, *, format_schema=None, on_text=None):
+                        while True:
+                            target = current_local[0]
+                            self._tried.add(target)
+                            try:
+                                return current_local[1].generate(
+                                    prompt, format_schema=format_schema, on_text=on_text,
+                                )
+                            except ProviderError as error:
+                                if not allow_smaller_fallback or not is_oom_error(error):
+                                    raise
+                                raw_models = self._runs.ollama(timeout=5).models()
+                                fallback = select_smaller_fallback(
+                                    target, execution["context"],
+                                    installed_models=raw_models, hardware=hardware_inventory(),
+                                    excluded=self._tried,
+                                )
+                                if fallback is None:
+                                    raise
+                                log.info("Opt-in OOM fallback switched %s -> %s at %d tokens.",
+                                         target, fallback, execution["context"])
+                                self._live.begin(self._live.stage, provider="ollama", model=fallback)
+                                residency.close()
+                                next_client = self._runs.ollama(
+                                    fallback, timeout=timeout, context=execution["context"],
+                                    check_cancelled=self._live.check_cancelled,
+                                )
+                                next_scheduled = residency.enter_context(
+                                    local_model_session(next_client, defer_residency=True),
+                                )
+                                current_local[0] = fallback
+                                current_local[1] = next_scheduled
+
+                local_runner = _FallbackLocal(self, live) if allow_smaller_fallback else scheduled
                 run_council(
-                    saved["task"], scheduled, cloud, live.await_cloud if cloud_pending else None,
+                    saved["task"], local_runner, cloud, live.await_cloud if cloud_pending else None,
                     checkpoint=save_at_boundary, requirements=registry["entries"] if registry is not None else None,
                     completed_steps=saved["steps"], workflow_version=version, hybrid=hybrid,
                     before_cloud=reserve_cloud if cloud_pending else None,
                     before_local=lambda stage: live.reserve_local(stage, save.reserve_local),
                     check_local_budget=save.check_local_budget if cloud_pending else None,
                     on_stage=begin, on_text=live.append, project_context=project_context,
+                    council_config=council_config, cloud_factory=cloud_factory,
+                    local_factory=(
+                        (lambda stage, model_name: (
+                            local_factory(stage, model_name) if model_name and model_name != current_local[0]
+                            else local_runner
+                        )) if version == CONFIGURABLE_COUNCIL_WORKFLOW else None
+                    ),
                 )
         except SessionCancelled:
             live.seal(check_cancellation=False)
@@ -602,27 +788,32 @@ class LocalRuns:
             if self.stopping.is_set():
                 raise SessionCancelled()
 
-        def dispatch_cloud(stage, key, prompt, deadline):
+        def dispatch_cloud(stage, key, prompt, schema, deadline):
             save.check_local_budget()
             live.await_cloud(prompt, dispatch_deadline=deadline)
             live.reserve_cloud(key, save.reserve_cloud)
             live.check_cloud_allowed()
-            client = self.codex(
-                live.check_cloud_allowed, model=stage.model, timeout=max(0, deadline - monotonic()),
+            cloud_client = self._build_cloud_client(
+                stage.provider, live.check_cloud_allowed, model=stage.model,
+                timeout=max(0, deadline - monotonic()),
             )
-            if isinstance(client, Codex):
-                client.request_deadline = deadline
+            if isinstance(cloud_client, Codex) or hasattr(cloud_client, "request_deadline"):
+                cloud_client.request_deadline = deadline
             live.check_cloud_allowed()
-            return client.generate(prompt), None
+            if schema is not None:
+                return cloud_client.generate(prompt, format_schema=schema), None
+            return cloud_client.generate(prompt), None
 
+        main_brain = (saved.get("council_config") or {}).get("main_brain")
+        custom_recipe = (saved.get("council_config") or {}).get("custom")
         with ExitStack() as residency:
             def dispatch(stage, prompt, schema, timeout):
                 nonlocal client, current, scheduled
                 deadline = monotonic() + timeout
                 key = preset_stage_key(stage)
                 live.begin(key, provider=stage.provider, model=stage.model)
-                if stage.provider == "codex":
-                    return dispatch_cloud(stage, key, prompt, deadline)
+                if is_cloud_provider(stage.provider):
+                    return dispatch_cloud(stage, key, prompt, schema, deadline)
                 settings = stage.model, stage.context_budget, stage.timeout
                 if settings != current:
                     residency.close()
@@ -645,9 +836,11 @@ class LocalRuns:
                     replacement=saved.get("replacement"),
                     requirements=registry["entries"] if registry is not None else (),
                     project_context=project_context, check_cancelled=check_cancelled,
-                    remaining_seconds=preset_seconds_remaining(started_at, preset=preset),
+                    remaining_seconds=preset_seconds_remaining(
+                        started_at, preset=preset, main_brain=main_brain, custom=custom_recipe,
+                    ),
                     inherited_steps=saved.get("inherited_steps"), inherit_checkpoint=inherit_checkpoint,
-                    preset=preset,
+                    preset=preset, main_brain=main_brain, custom=custom_recipe,
                 )
             finally:
                 residency.close()

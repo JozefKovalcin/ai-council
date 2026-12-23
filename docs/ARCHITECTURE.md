@@ -10,8 +10,8 @@ AI Council is a local-first workspace for generating, reviewing and verifying de
 | `ai_council/workflow.py`, `workflow_plan.py`, `preset_run.py` | Workflow definitions, plan preview, provider routing and replay of ordered checkpoints |
 | `ai_council/requirements.py`, `evidence.py` | Versioned requirements and revision-scoped file evidence with hash drift detection |
 | `ai_council/findings.py`, `rebuttal.py`, `final_verification.py` | Structured review, proposer decisions and final coverage with source validation |
-| `ai_council/sessions.py` | SQLite schema v13, schema migration, stage checkpoints, stale stages, rerun drafts and local/cloud attempt accounting |
-| `ai_council/providers.py`, `workload.py` | Ollama HTTP and native Codex CLI adapters, workspace-wide local workload lock |
+| `ai_council/sessions.py` | SQLite schema v14, schema migration, stage checkpoints, stale stages, rerun drafts, `session_council_configs`, and local/cloud attempt accounting |
+| `ai_council/providers.py`, `workload.py` | Ollama HTTP, native Codex CLI, and subscription CLI adapters (Claude, Gemini, Kimi), plus workspace-wide local workload lock |
 | `ai_council/local_runs.py`, `web.py`, `exports.py` | Loopback FastAPI worker, exact cloud previews, cancellation, SSE progress, history and read-only export |
 | `web/` | React and TypeScript client built with Vite and Tailwind CSS |
 
@@ -30,6 +30,12 @@ Workflow versions and SQLite schema versions are independent. The v4-to-v5 datab
 | v3 | v2 sequence followed by `final_verification` | Same two Codex stages as v1. Final verification runs locally. | `final_verification` |
 | v4 | Same sequence as v3 with General Problem Solving prompts | Same routing as v3 | `final_verification` |
 | v5 | Two blind proposals, up to two review rounds, synthesis and final coverage | Local Only preset with Gemma and GPT-OSS | `final_verification` |
+| v6 | Two blind local proposals, one review round, synthesis and final coverage | Quick preset with one Codex synthesis approval | `final_verification` |
+| v7 | `ollama_proposal` → optional `cloud_proposal:<provider>` → `cross_examination` → optional `cloud_review:<provider>` → `rebuttal` → `revision` → `synthesis` → `final_verification` | Configurable Main Brain (Ollama/Codex/Claude/Gemini/Kimi) and up to 4 paid cloud council members (proposer/reviewer); persisted in `session_council_configs` (schema v14). Every cloud call uses explicit exact-payload preview/approval and the fail-closed `cloud_attempts` ledger. | `final_verification` |
+| v8 | Two blind proposals (local + cloud), two review rounds, synthesis and final coverage | Balanced preset (default Codex, overridable Main Brain to Claude/Gemini/Kimi) | `final_verification` |
+| v9 | Two blind proposals, three review rounds, synthesis, `evidence-verifier` and `final-judge` | Deep preset (uses distinct stage key `final_verification:0:evidence-verifier` before terminal `final_verification`) | `final_verification` |
+| v10 | Two blind proposals, two technical/critical review rounds, synthesis and final coverage | Technical preset (default Codex, overridable Main Brain) | `final_verification` |
+| v11 | User-defined DAG of proposals, rounds, synthesis and verification | Custom workflow executed from `#workflows` (`WorkflowEditor`); enforces Kahn cycle detection, forward-reference and over-budget checks before dispatch | `final_verification` |
 
 In v1, archived plain-text reviews remain readable and resumable. Versions 2–3 require a structured review. A system checkpoint can stand in for rebuttal or revision when there are no applicable findings or accepted changes. Both proposals receive the original task and applicable requirement inputs without seeing each other's output. The hybrid sequences spend at most two attempts on the original Codex stages.
 

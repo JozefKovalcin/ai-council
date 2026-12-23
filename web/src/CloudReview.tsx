@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { useHistoryRequest } from './history'
+import { providerLabels, useHistoryRequest } from './history'
 
 type CloudPreview = {
   id: string
@@ -8,6 +8,7 @@ type CloudPreview = {
   attempt: number
   limit: number
   expires_after_seconds: number
+  provider?: string
   destination: string
   model: string
   reasoning_effort: string | null
@@ -38,18 +39,20 @@ export function CloudReview({ session, stage, elapsed }: { session: string; stag
     }
   }
 
+  const label = providerLabels[preview?.provider ?? 'codex'] ?? (preview?.provider ?? 'Codex')
+
   return (
     <section className="cloud-review" aria-labelledby="cloud-review-title">
-      <h3 id="cloud-review-title">Review Codex payload</h3>
+      <h3 id="cloud-review-title">Review {label} payload</h3>
       {preview ? (
         <>
           <p className="form-note">{preview.destination} · Request {preview.attempt} of {preview.limit}</p>
           <p className="form-note">{preview.model}{preview.reasoning_effort && ` · ${preview.reasoning_effort} reasoning effort`}</p>
           <p className="form-note">Approval expires in {remaining} s.</p>
-          <pre className="plain-text" aria-label="Exact Codex payload" tabIndex={0} dir="ltr">{preview.prompt}</pre>
+          <pre className="plain-text" aria-label={`Exact ${label} payload`} tabIndex={0} dir="ltr">{preview.prompt}</pre>
           <button type="button" className="button" disabled={submitting || approved || remaining === 0}
             onClick={() => void approve(preview)}>
-            {approved ? 'Approval recorded' : 'Approve and send to Codex'}
+            {approved ? 'Approval recorded' : `Approve and send to ${label}`}
           </button>
         </>
       ) : result ? (

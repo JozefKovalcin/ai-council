@@ -162,6 +162,7 @@ class RebuttalTests(unittest.TestCase):
                         raise KeyboardInterrupt
             with sqlite3.connect(db) as old:
                 old.executescript("""
+                    DROP TABLE session_council_configs;
                     DROP TABLE archived_steps;
                     DROP TABLE archived_executions;
                     DROP TABLE rerun_drafts;

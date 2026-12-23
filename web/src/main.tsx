@@ -1,8 +1,13 @@
 import { StrictMode, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import type { Checkpoint, Coverage, SavedFinding, SavedRebuttal, Session, SessionDetail } from './history'
-import { executablePresetNames, useHistoryRequest, useHistoryRoute } from './history'
+import {
+  executablePresetNames, providerLabels, useHistoryRequest, useHistoryRoute, workflowOutputHeadings,
+} from './history'
 import { NewSession } from './NewSession'
+import { WorkflowEditor } from './WorkflowEditor'
+import { Benchmarking } from './Benchmarking'
+import { Diagnostics } from './Diagnostics'
 import { AgentManager } from './AgentManager'
 import { ModelManager } from './ModelManager'
 import { ProjectContext } from './ProjectContext'
@@ -23,7 +28,7 @@ const stages: Record<string, string> = {
   synthesis: 'Synthesis',
   final_verification: 'Final verification',
 }
-const providers: Record<string, string> = { ollama: 'Ollama', codex: 'Codex', system: 'Workflow' }
+const providers: Record<string, string> = providerLabels
 const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' })
 const duration = new Intl.NumberFormat(undefined, { maximumFractionDigits: 3 })
 const isRunning = (item: SessionDetail) => item.status === 'running' || item.status === 'pausing'
@@ -31,6 +36,14 @@ const hasRunningSession = (sessions: Session[]) => sessions.some((item) => item.
 const detailStatus = (item: SessionDetail) => item.recovery_required ? 'recovery needed' : item.status
 
 function stageLabel(stage: string, checkpoint?: Checkpoint) {
+  if (stage.startsWith('cloud_proposal:')) {
+    const provider = stage.slice('cloud_proposal:'.length)
+    return `${providers[provider] ?? provider} proposal`
+  }
+  if (stage.startsWith('cloud_review:')) {
+    const provider = stage.slice('cloud_review:'.length)
+    return `${providers[provider] ?? provider} review`
+  }
   const [node, rawRound, slot] = stage.split(':')
   const round = checkpoint?.round ?? Number(rawRound)
   const agent = checkpoint?.agent_slot ?? slot
@@ -190,8 +203,8 @@ function SessionExport({ sessionId, executionRevision }: { sessionId: string; ex
   )
 }
 
-function Prompt({ text, exportSessionId, executionRevision, answer }: {
-  text: string; exportSessionId?: string; executionRevision?: number; answer: boolean
+function Prompt({ text, exportSessionId, executionRevision, heading }: {
+  text: string; exportSessionId?: string; executionRevision?: number; heading: string
 }) {
   const [feedback, setFeedback] = useState('')
 
@@ -204,12 +217,13 @@ function Prompt({ text, exportSessionId, executionRevision, answer }: {
     }
   }
 
+  const isAnswer = heading === 'Final answer'
   return (
     <section className="sheet prompt-sheet" aria-labelledby="prompt-title">
       <header className="section-heading">
-        <h3 id="prompt-title">{exportSessionId ? (answer ? 'Final answer' : 'Final prompt') : 'Saved synthesis'}</h3>
+        <h3 id="prompt-title">{exportSessionId ? heading : 'Saved synthesis'}</h3>
         <div className="export-actions">
-          <button type="button" className="button quiet" onClick={copy}>{answer ? 'Copy answer' : 'Copy prompt'}</button>
+          <button type="button" className="button quiet" onClick={copy}>{isAnswer ? 'Copy answer' : 'Copy prompt'}</button>
           {exportSessionId && <SessionExport sessionId={exportSessionId} executionRevision={executionRevision} />}
         </div>
       </header>
@@ -482,8 +496,17 @@ function SessionView({ item, onChanged }: { item: SessionDetail; onChanged: () =
         <div className="detail-meta"><span>{item.preset ? `${executablePresetNames[item.preset]} preset` : item.mode === 'hybrid' ? 'Hybrid run' : 'Local run'}</span><Status value={detailStatus(item)} /><span>{sessionDate(item.created_at)}</span></div>
         <h2>{title}</h2>
         <p className="model-line">{item.preset ? [...new Set(item.steps.flatMap((step) => step.model ? [step.model] : []))].join(' + ')
+          : item.council_config ? [
+            `Main brain: ${providers[item.council_config.main_brain.provider] ?? item.council_config.main_brain.provider} (${item.council_config.main_brain.model ?? item.local_model})`,
+            ...item.council_config.council_members.map(
+              (member) => `${providers[member.provider] ?? member.provider} (${member.model ?? 'default'}, ${member.role})`,
+            ),
+            item.local_model ? `Local: ${item.local_model}` : null,
+          ].filter(Boolean).join(' · ')
           : [item.local_model, item.codex_model].filter(Boolean).join(' + ')}</p>
-        {item.cloud_budget && <p className="form-note">Codex attempts {item.cloud_budget.attempted_stages.length} / {item.cloud_budget.limit}</p>}
+        {item.cloud_budget && <p className="form-note">
+          {item.council_config ? 'Cloud attempts' : 'Codex attempts'} {item.cloud_budget.attempted_stages.length} / {item.cloud_budget.limit}
+        </p>}
         {item.local_budget?.limit != null && <p className="form-note">Ollama calls charged {item.local_budget.charged} / {item.local_budget.limit}</p>}
         {item.preset && item.execution.context != null && <p className="form-note">
           Context {item.execution.context.toLocaleString()} tokens
@@ -537,7 +560,7 @@ function SessionView({ item, onChanged }: { item: SessionDetail; onChanged: () =
       </div>}
       {prompt && <Prompt text={prompt} exportSessionId={item.final !== null ? item.id : undefined}
         executionRevision={item.preset ? item.execution.execution_revision : undefined}
-        answer={item.template === 'problem_solving'} />}
+        heading={workflowOutputHeadings[item.template] ?? 'Final prompt'} />}
       {item.final !== null && item.execution.execution_revision > 1 &&
         <ExecutionComparison key={item.execution.execution_revision} item={item} />}
       {item.final_verification && <CoverageReport report={item.final_verification} />}
@@ -583,10 +606,16 @@ function App() {
   const history = useHistoryRequest<Session[]>('/api/sessions', reload, dashboarding ? hasRunningSession : undefined)
   const sessions = history && 'data' in history ? history.data : []
   const creating = route === 'new'
+  const editingWorkflows = route === 'workflows'
+  const benchmarking = route === 'benchmarks'
+  const diagnosing = route === 'diagnostics'
   const managingAgents = route === 'agents'
   const managingModels = route === 'models'
   const managingContext = route === 'context'
-  const workspacePage = dashboarding || creating || managingAgents || managingModels || managingContext
+  const workspacePage = (
+    dashboarding || creating || editingWorkflows || benchmarking || diagnosing
+    || managingAgents || managingModels || managingContext
+  )
   const id = workspacePage ? undefined : (route ?? sessions[0]?.id)
   const detail = useHistoryRequest<SessionDetail>(id ? `/api/sessions/${id}` : null, reload, isRunning)
   const active = detail && 'data' in detail ? detail.data : undefined
@@ -616,6 +645,9 @@ function App() {
           <a className="button new-link" href="#context" aria-current={managingContext ? 'location' : undefined} onClick={focusDetail}>Project context</a>
           <a className="button new-link" href="#models" aria-current={managingModels ? 'location' : undefined} onClick={focusDetail}>Models</a>
           <a className="button new-link" href="#agents" aria-current={managingAgents ? 'location' : undefined} onClick={focusDetail}>Agents</a>
+          <a className="button new-link" href="#workflows" aria-current={editingWorkflows ? 'location' : undefined} onClick={focusDetail}>Workflows</a>
+          <a className="button new-link" href="#benchmarks" aria-current={benchmarking ? 'location' : undefined} onClick={focusDetail}>Benchmarks</a>
+          <a className="button new-link" href="#diagnostics" aria-current={diagnosing ? 'location' : undefined} onClick={focusDetail}>Diagnostics</a>
           <a className="button new-link" href="#new" aria-current={creating ? 'location' : undefined} onClick={focusDetail}>New session</a>
           <label className="theme-label">Theme
           <select value={theme} onChange={(event) => {
@@ -655,11 +687,19 @@ function App() {
             </nav>
           )}
         </aside>
-        <main className="detail" id="session-detail" tabIndex={-1} aria-label={dashboarding ? 'Dashboard' : 'Session detail'}>
+        <main className="detail" id="session-detail" tabIndex={-1} aria-label={
+          dashboarding ? 'Dashboard'
+            : benchmarking ? 'Benchmarking'
+              : diagnosing ? 'Diagnostics'
+                : 'Session detail'
+        }>
           {dashboarding && <Dashboard sessions={history && 'data' in history ? history.data : undefined}
             error={history && 'error' in history ? history.error : undefined} onRefresh={refreshSessions}
             onSelect={focusDetail} formatTitle={taskTitle} formatDate={sessionDate} />}
           {creating && <NewSession onStarted={showStarted} />}
+          {editingWorkflows && <WorkflowEditor onStarted={showStarted} />}
+          {benchmarking && <Benchmarking />}
+          {diagnosing && <Diagnostics />}
           {managingAgents && <AgentManager />}
           {managingModels && <ModelManager />}
           {managingContext && <ProjectContext />}

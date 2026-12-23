@@ -9,20 +9,32 @@ from time import monotonic
 from .final_verification import VERIFICATION_SCHEMA, parse_verification, verification_targets
 from .findings import REVIEW_SCHEMA, parse_review
 from .model_management import _local_tag
-from .providers import ProviderError
+from .providers import ProviderError, is_cloud_provider
 from .rebuttal import REBUTTAL_SCHEMA, parse_rebuttal
 from .sessions import LocalBudgetExhausted
 from .workflow import _intake, _stage_prompt, cloud_prompt, validate_task
 from .workflow_plan import resolve_workflow_plan
 
 
-def preset_plan(context=8192, *, replacement=None, preset="local_only"):
-    if preset == "quick":
+EXECUTABLE_PRESETS = ("local_only", "quick", "balanced", "deep", "technical", "custom")
+
+
+def preset_plan(context=8192, *, replacement=None, preset="local_only", main_brain=None, custom=None):
+    if preset == "custom":
+        if custom is None or replacement is not None or main_brain is not None:
+            raise ValueError("Supply a custom workflow recipe without built-in overrides.")
+        return resolve_workflow_plan("custom", custom=custom)
+    if custom is not None:
+        raise ValueError("Custom settings require the Custom preset.")
+    if preset in ("quick", "balanced", "deep", "technical"):
+        label = preset.title()
         if type(context) is not int or context != 8192 or replacement is not None:
-            raise ValueError("Quick requires its reviewed 8,192 token context and agent routing.")
-        return resolve_workflow_plan(preset)
+            raise ValueError(f"{label} requires its reviewed 8,192 token context and agent routing.")
+        return resolve_workflow_plan(preset, main_brain=main_brain)
     if preset != "local_only":
         raise ValueError("This workflow preset is preview only.")
+    if main_brain is not None and (not isinstance(main_brain, dict) or main_brain.get("provider") != "ollama"):
+        raise ValueError("Local Only requires an Ollama main brain.")
     if type(context) is not int or context not in (8192, 16384):
         raise ValueError("Select an 8,192 or 16,384 token context for Local Only.")
     plan = resolve_workflow_plan("local_only")
@@ -56,18 +68,22 @@ def _replace_preset_agent(plan, replacement):
     return replace(plan, stages=stages)
 
 
-def preset_steps(context=8192, *, replacement=None, preset="local_only"):
-    return preset_plan(context, replacement=replacement, preset=preset).stages
+def preset_steps(context=8192, *, replacement=None, preset="local_only", main_brain=None, custom=None):
+    return preset_plan(context, replacement=replacement, preset=preset, main_brain=main_brain, custom=custom).stages
 
 
-def preset_seconds_remaining(created_at, *, preset="local_only"):
+def preset_seconds_remaining(created_at, *, preset="local_only", main_brain=None, custom=None):
     started = datetime.fromisoformat(created_at).replace(tzinfo=timezone.utc)
     elapsed = max(0, (datetime.now(timezone.utc) - started).total_seconds())
-    return preset_plan(preset=preset).limits.session_timeout - elapsed
+    return preset_plan(preset=preset, main_brain=main_brain, custom=custom).limits.session_timeout - elapsed
 
 
 def preset_stage_key(stage):
-    return stage.node if stage.node in ("synthesis", "final_verification") else stage.id
+    if stage.node == "synthesis":
+        return "synthesis"
+    if stage.node == "final_verification" and stage.role == "final-judge":
+        return "final_verification"
+    return stage.id
 
 
 def preset_rerun_impact(stage_key: str) -> tuple[list[str], list[str]]:
@@ -124,8 +140,9 @@ def _drafts(steps, identifiers):
     return {key: steps[key]["text"] for key in proposals}
 
 
-def preset_report(steps, task, requirements, *, context=8192, replacement=None, preset="local_only"):
-    plan = preset_plan(context, replacement=replacement, preset=preset)
+def preset_report(steps, task, requirements, *, context=8192, replacement=None, preset="local_only",
+                  main_brain=None, custom=None):
+    plan = preset_plan(context, replacement=replacement, preset=preset, main_brain=main_brain, custom=custom)
     return _run(plan, task, requirements or (), steps, None, replacement=replacement)
 
 
@@ -146,11 +163,11 @@ def validate_preset_inheritance(task, inherited_steps, *, requirements=(), proje
 
 def run_local_preset(task, dispatch, *, checkpoint, requirements=(), completed_steps=(), project_context=None,
                      check_cancelled=None, remaining_seconds=None, inherited_steps=None, inherit_checkpoint=None,
-                     context=8192, replacement=None, preset="local_only"):
+                     context=8192, replacement=None, preset="local_only", main_brain=None, custom=None):
     """Run at most one generation per stage through the caller's scheduler and ledger."""
     started = monotonic()
     validate_task(task)
-    plan = preset_plan(context, replacement=replacement, preset=preset)
+    plan = preset_plan(context, replacement=replacement, preset=preset, main_brain=main_brain, custom=custom)
     _run(plan, task, requirements or (), completed_steps, None, replacement=replacement)
     if inherited_steps:
         if preset != "local_only":
@@ -246,7 +263,8 @@ def _run(plan, task, requirements, completed_steps, dispatch, *, checkpoint=None
                 "Choose accept, reject or unresolved and give a reason. For evidence use task or "
                 "ollama_proposal with an exact quote. Otherwise use none and an empty quote."
             )
-            author_id, review_id = stage.requires
+            author_id = next(identifier for identifier in stage.requires if steps[identifier]["node"] == "independent_proposals")
+            review_id = next(identifier for identifier in stage.requires if steps[identifier]["node"] == "cross_examination")
             proposal = sources[author_id]
             round_findings = steps[review_id]["findings"]
             assigned = [item for item in round_findings if item["source"] in ("task", author_id)]
@@ -330,7 +348,7 @@ def _run(plan, task, requirements, completed_steps, dispatch, *, checkpoint=None
             started = monotonic()
             if skip is None:
                 prompt = _stage_prompt(instructions, inputs, bool(requirements), context_items)
-                if stage.provider == "codex":
+                if is_cloud_provider(stage.provider):
                     prompt = cloud_prompt(prompt)
                 timeout = min(started + stage.timeout, deadline) - monotonic()
                 if timeout <= 0:

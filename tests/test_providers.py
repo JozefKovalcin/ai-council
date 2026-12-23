@@ -329,7 +329,7 @@ class CodexTests(unittest.TestCase):
             self.assertTrue(credential_variables.keys().isdisjoint(call.kwargs["env"]))
 
     def test_rejects_unreviewed_version_before_login_or_generation(self):
-        for raw in (b"codex-cli 0.172.0-alpha.1", b"codex-cli 0.173.0", b"invalid"):
+        for raw in (b"codex-cli 0.172.0-alpha.1", b"codex-cli 0.173.0", b"codex-cli 0.177.4-alpha.1", b"codex-cli 0.178.0", b"invalid"):
             version = subprocess.CompletedProcess([], 0, raw, b"private diagnostic")
             with (
                 self.subTest(raw=raw),
@@ -344,6 +344,25 @@ class CodexTests(unittest.TestCase):
             self.assertEqual(run.call_args.args[0][-1], "--version")
             run.assert_called_once()
             execute.assert_not_called()
+
+    def test_supports_reviewed_0_177_4_policy_flags_and_features(self):
+        version = subprocess.CompletedProcess([], 0, b"codex-cli 0.177.4\n", b"")
+        completed = subprocess.CompletedProcess([], 0, self.completed_turn, b"")
+        with (
+            patch("ai_council.providers.subprocess.run", side_effect=[version, self.authentication]),
+            patch("ai_council.providers._execute_codex", return_value=completed) as execute,
+        ):
+            result = Codex(CODEX_PATH).generate("sample prompt")
+        self.assertEqual(result.text, "Final answer")
+        args = execute.call_args.args[0]
+        self.assertIn("--ignore-rules", args)
+        self.assertNotIn("skill_search", args)
+        for feature in (
+            "goals", "sleep_tool", "browser_use_full_cdp_access",
+            "in_app_local_automation", "skill_mcp_dependency_install", "tool_call_mcp_elicitation",
+        ):
+            index = args.index(feature)
+            self.assertEqual(args[index - 1], "--disable")
 
     def test_rejects_unreviewed_models_without_running_preflight(self):
         with patch("ai_council.providers.subprocess.run") as run:
@@ -452,3 +471,166 @@ class CodexTests(unittest.TestCase):
                 execute("import time; time.sleep(2)", timeout=0.1)
             self.assertEqual(expired.exception.code, "provider_timeout")
             self.assertEqual(expired.exception.outcome, "ambiguous")
+
+
+class SubscriptionCLIProviderTests(unittest.TestCase):
+    def test_claude_cli_builds_text_only_args_strips_api_keys_and_parses_result(self):
+        from ai_council.providers import ClaudeCLI, _claude_result
+
+        version = subprocess.CompletedProcess([], 0, b"2.1.4 (Claude Code)\n", b"")
+        captured = {}
+
+        def fake_exec(args, prompt, **kwargs):
+            captured["args"] = args
+            captured["prompt"] = prompt
+            captured["env"] = kwargs["env"]
+            stdout = json.dumps({
+                "type": "result",
+                "subtype": "success",
+                "is_error": False,
+                "result": "Claude synthesis output.",
+                "usage": {"input_tokens": 120, "output_tokens": 45},
+            }).encode()
+            return subprocess.CompletedProcess(args, 0, stdout, b"")
+
+        adapter = ClaudeCLI(Path("claude.exe").resolve(), "sonnet", timeout=30)
+        with (
+            patch.dict("os.environ", {"ANTHROPIC_API_KEY": "sk-ant-secret", "CLAUDE_CONFIG_DIR": "C:/cfg"}, clear=False),
+            patch("ai_council.providers.subprocess.run", return_value=version),
+            patch("ai_council.providers._execute_cli", side_effect=fake_exec),
+        ):
+            gen = adapter.generate("Hello Claude")
+        self.assertEqual(gen.text, "Claude synthesis output.")
+        self.assertEqual(gen.model, "sonnet")
+        self.assertEqual(gen.usage, {"input_tokens": 120, "output_tokens": 45})
+        self.assertEqual(captured["prompt"], b"Hello Claude")
+        self.assertNotIn("ANTHROPIC_API_KEY", captured["env"])
+        self.assertIn("--bare", captured["args"])
+        self.assertIn("--disallowedTools", captured["args"])
+        self.assertIn("--no-session-persistence", captured["args"])
+
+        with self.assertRaises(ProviderError) as tool_err:
+            _claude_result(json.dumps({"result": "ok", "tool_uses": [{"name": "Bash"}]}).encode(), b"", 0, "sonnet")
+        self.assertEqual(tool_err.exception.code, "unsupported_capability")
+
+        with self.assertRaises(ProviderError) as quota_err:
+            _claude_result(json.dumps({"is_error": True, "result": "Rate limit reached"}).encode(), b"", 1, "sonnet")
+        self.assertEqual(quota_err.exception.code, "provider_quota")
+
+    def test_gemini_cli_writes_no_tools_settings_and_rejects_tool_calls(self):
+        from ai_council.providers import GeminiCLI, _gemini_result
+
+        version = subprocess.CompletedProcess([], 0, b"0.4.2\n", b"")
+        settings_seen = {}
+
+        def fake_exec(args, prompt, **kwargs):
+            settings_path = Path(kwargs["cwd"]) / ".gemini" / "settings.json"
+            settings_seen["exists"] = settings_path.is_file()
+            settings_seen["data"] = json.loads(settings_path.read_text(encoding="utf-8"))
+            settings_seen["args"] = args
+            settings_seen["env"] = kwargs["env"]
+            stdout = json.dumps({
+                "response": "Gemini draft.",
+                "stats": {"tools": {"totalCalls": 0}, "tokens": {"input": 80, "output": 30}},
+            }).encode()
+            return subprocess.CompletedProcess(args, 0, stdout, b"")
+
+        adapter = GeminiCLI(Path("gemini.exe").resolve(), "gemini-2.5-pro", timeout=30)
+        with (
+            patch.dict("os.environ", {
+                "GEMINI_API_KEY": "gm-secret",
+                "GOOGLE_API_KEY": "g-secret",
+                "GOOGLE_CLOUD_PROJECT": "demo-gcp-project",
+            }, clear=False),
+            patch("ai_council.providers.subprocess.run", return_value=version),
+            patch("ai_council.providers._execute_cli", side_effect=fake_exec),
+        ):
+            gen = adapter.generate("Hello Gemini")
+        self.assertTrue(settings_seen["exists"])
+        self.assertEqual(settings_seen["data"], {"tools": {"core": [], "exclude": ["*"]}, "mcpServers": {}})
+        self.assertIn("-p", settings_seen["args"])
+        self.assertIn("plan", settings_seen["args"])
+        self.assertEqual(settings_seen["env"].get("GOOGLE_CLOUD_PROJECT"), "demo-gcp-project")
+        self.assertNotIn("GEMINI_API_KEY", settings_seen["env"])
+        self.assertNotIn("GOOGLE_API_KEY", settings_seen["env"])
+        self.assertEqual(gen.text, "Gemini draft.")
+        self.assertEqual(gen.usage, {"input": 80, "output": 30})
+
+        with self.assertRaises(ProviderError) as sunset_err:
+            _gemini_result(
+                b"",
+                b"This client is no longer supported for Gemini Code Assist for individuals. "
+                b"See /docs/get-started/authentication/",
+                1, "gemini-2.5-pro",
+            )
+        self.assertEqual(sunset_err.exception.code, "unsupported_capability")
+
+        with self.assertRaises(ProviderError) as tool_err:
+            _gemini_result(json.dumps({
+                "response": "done", "stats": {"tools": {"totalCalls": 1}},
+            }).encode(), b"", 0, "gemini-2.5-pro")
+        self.assertEqual(tool_err.exception.code, "unsupported_capability")
+
+    def test_kimi_cli_parses_stream_json_and_rejects_tool_events(self):
+        from ai_council.providers import KimiCLI, _kimi_result
+
+        version = subprocess.CompletedProcess([], 0, b"1.2.0\n", b"")
+        stdout = b"\n".join([
+            json.dumps({"type": "status", "message": "thinking"}).encode(),
+            json.dumps({"type": "message", "role": "assistant", "content": "Kimi answer.",
+                        "usage": {"input_tokens": 55, "output_tokens": 19}}).encode(),
+        ])
+        captured = {}
+
+        def fake_exec(args, prompt, **kwargs):
+            captured["args"] = args
+            captured["env"] = kwargs["env"]
+            return subprocess.CompletedProcess(args, 0, stdout, b"")
+
+        adapter = KimiCLI(Path("kimi.exe").resolve(), "kimi-k2.5", timeout=30)
+        with (
+            patch.dict("os.environ", {"MOONSHOT_API_KEY": "ms-secret", "KIMI_API_KEY": "k-secret"}, clear=False),
+            patch("ai_council.providers.subprocess.run", return_value=version),
+            patch("ai_council.providers._execute_cli", side_effect=fake_exec),
+        ):
+            gen = adapter.generate("Hello Kimi")
+        self.assertEqual(gen.text, "Kimi answer.")
+        self.assertEqual(gen.usage, {"input_tokens": 55, "output_tokens": 19})
+        self.assertNotIn("MOONSHOT_API_KEY", captured["env"])
+        self.assertNotIn("KIMI_API_KEY", captured["env"])
+        self.assertIn("--final-message-only", captured["args"])
+
+        with self.assertRaises(ProviderError) as tool_err:
+            _kimi_result(json.dumps({"type": "tool_call", "name": "shell"}).encode(), b"", 0, "kimi-k2.5")
+        self.assertEqual(tool_err.exception.code, "unsupported_capability")
+
+    def test_factory_rejects_unsupported_provider_and_model(self):
+        from ai_council.providers import create_cloud_provider
+
+        with self.assertRaises(ProviderError) as unknown:
+            create_cloud_provider("unknown")
+        self.assertEqual(unknown.exception.code, "unsupported_capability")
+        with patch("ai_council.providers.find_claude", return_value=Path("claude.exe").resolve()):
+            with self.assertRaises(ProviderError) as bad_model:
+                create_cloud_provider("claude", model="not-a-model")
+            self.assertEqual(bad_model.exception.code, "unsupported_capability")
+            with self.assertRaises(ProviderError) as bad_effort:
+                create_cloud_provider("claude", model="sonnet", reasoning_effort="high")
+            self.assertEqual(bad_effort.exception.code, "unsupported_capability")
+
+    def test_ollama_detects_oom_in_stream_error_packet(self):
+        ollama = Ollama("demo:8b")
+        stream_line = json.dumps({"error": "llama runner process out of memory"}).encode() + b"\n"
+
+        class FakeResponse:
+            def __init__(self):
+                self._buf = BytesIO(stream_line)
+
+            def readline(self, size=-1):
+                return self._buf.readline(size)
+
+        from time import monotonic_ns
+
+        with self.assertRaises(ProviderError) as raised:
+            ollama._stream(FakeResponse(), monotonic_ns(), None)
+        self.assertEqual(raised.exception.code, "resource_exhausted")

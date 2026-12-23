@@ -139,10 +139,38 @@ class WorkflowPlanApiTests(unittest.TestCase):
             response = client.post(ENDPOINT, headers={"Origin": ORIGIN}, json={"preset": "balanced"})
             self.assertEqual(response.status_code, 200, response.text)
             preview = response.json()
-            self.assertFalse(preview["execution_available"])
+            self.assertTrue(preview["execution_available"])
             self.assertEqual(preview["plan"]["preset"], "balanced")
             self.assertGreater(preview["plan"]["planned_cloud_calls"], 0)
             self.assertLessEqual(preview["plan"]["planned_cloud_calls"], preview["plan"]["limits"]["cloud_calls"])
+            custom = client.post(
+                ENDPOINT, headers={"Origin": ORIGIN},
+                json={
+                    "preset": "custom",
+                    "custom": {
+                        "agents": {
+                            "lead": {"role": "lead-architect", "provider": "ollama", "model": "gemma4:12b",
+                                     "context_budget": 8192, "timeout": 30, "max_retries": 0},
+                            "alt": {"role": "independent-analyst", "provider": "ollama", "model": "gpt-oss:20b",
+                                    "context_budget": 8192, "timeout": 30, "max_retries": 0},
+                            "rev": {"role": "critical-reviewer", "provider": "ollama", "model": "gpt-oss:20b",
+                                    "context_budget": 8192, "timeout": 30, "max_retries": 0},
+                            "fix": {"role": "prompt-engineer", "provider": "ollama", "model": "gemma4:12b",
+                                    "context_budget": 8192, "timeout": 30, "max_retries": 0},
+                            "syn": {"role": "synthesis-agent", "provider": "ollama", "model": "gemma4:12b",
+                                    "context_budget": 8192, "timeout": 30, "max_retries": 0},
+                            "judge": {"role": "final-judge", "provider": "ollama", "model": "gpt-oss:20b",
+                                      "context_budget": 8192, "timeout": 30, "max_retries": 0},
+                        },
+                        "proposals": ["lead", "alt"],
+                        "rounds": [{"reviewer": "rev", "rebuttal": "lead", "reviser": "fix"}],
+                        "synthesis": "syn",
+                        "verification": ["judge"],
+                        "limits": {"local_calls": 7, "cloud_calls": 0, "session_timeout": 210},
+                    },
+                },
+            ).json()
+            self.assertTrue(custom["execution_available"])
             quick = client.post(ENDPOINT, headers={"Origin": ORIGIN}, json={"preset": "quick"}).json()
             self.assertTrue(quick["execution_available"])
             self.assertEqual(quick["plan"]["planned_cloud_calls"], 1)
@@ -213,9 +241,10 @@ class WorkflowPlanApiTests(unittest.TestCase):
         with TestClient(create_app(database, ollama=ollama, codex=codex), base_url=ORIGIN) as client:
             payload = {"preset": "local_only", "task": "Design a local CSV validator."}
             self.assertEqual(client.post(START, json=payload).status_code, 403)
-            for fields in ({"mode": "hybrid"}, {"model": "gemma4:12b"}, {"preset": "balanced"},
+            for fields in ({"mode": "hybrid"}, {"model": "gemma4:12b"}, {"preset": "custom"},
                            {"task": " "}, {"context": 32768}, {"preset": "quick", "context": 16384},
-                           {"preset": "quick", "context_snapshot_id": 1}):
+                           {"preset": "quick", "context_snapshot_id": 1},
+                           {"preset": "local_only", "main_brain": {"provider": "claude", "model": "sonnet"}}):
                 result = client.post(START, headers={"Origin": ORIGIN}, json={**payload, **fields})
                 self.assertEqual(result.status_code, 422, result.text)
             ollama.assert_not_called()
@@ -225,6 +254,192 @@ class WorkflowPlanApiTests(unittest.TestCase):
             self.assertEqual(client.get("/api/sessions").json(), [])
         ollama.return_value.generate.assert_not_called()
         codex.assert_not_called()
+
+    def test_balanced_preset_executes_with_claude_main_brain_and_two_approvals(self):
+        from ai_council.providers import ProviderHealth
+
+        root = Path(self.enterContext(TemporaryDirectory(dir=Path.cwd())))
+        database = root / "council.sqlite3"
+        headers = {"Origin": ORIGIN}
+        claude_calls = []
+
+        def ollama(model="", **_kwargs):
+            provider = Mock()
+            provider.models.return_value = [{"name": "gemma4:12b"}, {"name": "gpt-oss:20b"}]
+
+            def generate(prompt, *, format_schema, **_kwargs):
+                fields = (format_schema or {}).get("properties", {})
+                if "findings" in fields:
+                    return Generation('{"findings":[]}', model, {})
+                if "assessments" in fields:
+                    return Generation(
+                        '{"assessments":[{"target_id":"task","status":"covered",'
+                        '"reason":"Checked.","quote":"Validate CSV offline."}]}',
+                        model, {},
+                    )
+                return Generation("Validate CSV offline.", model, {})
+
+            provider.generate.side_effect = generate
+            return provider
+
+        def claude_factory(check_cancelled, *, model=None, **_kwargs):
+            class FakeClaude:
+                def generate(self, prompt, *, format_schema=None):
+                    check_cancelled()
+                    claude_calls.append(model)
+                    return Generation("Validate CSV offline.", model, {})
+            return FakeClaude()
+
+        app = create_app(
+            database, ollama=ollama,
+            cloud_providers={"claude": claude_factory},
+            cloud_health={"claude": lambda: ProviderHealth("1.0.0", True)},
+        )
+        with TestClient(app, base_url=ORIGIN) as client:
+            started = client.post(
+                START, headers=headers,
+                json={
+                    "preset": "balanced",
+                    "task": "Design a balanced CSV validator.",
+                    "main_brain": {"provider": "claude", "model": "sonnet"},
+                },
+            )
+            self.assertEqual(started.status_code, 202, started.text)
+            location = started.headers["Location"]
+            for stage, attempt in (("independent_proposals:0:independent-analyst", 1), ("synthesis", 2)):
+                deadline = monotonic() + 5
+                preview = None
+                while monotonic() < deadline:
+                    resp = client.get(location + "/cloud-preview")
+                    if resp.status_code == 200 and resp.json()["stage"] == stage:
+                        preview = resp.json()
+                        break
+                    sleep(0.02)
+                self.assertIsNotNone(preview, f"Missing preview for {stage}")
+                self.assertEqual(preview["provider"], "claude")
+                self.assertEqual(preview["destination"], "Claude via Claude Code CLI")
+                self.assertEqual((preview["attempt"], preview["limit"]), (attempt, 2))
+                self.assertEqual(
+                    client.post(f"{location}/cloud-preview/{preview['id']}/approve", headers=headers).status_code, 202,
+                )
+            deadline = monotonic() + 5
+            detail = None
+            while monotonic() < deadline:
+                detail = client.get(location).json()
+                if detail["status"] not in ("running", "pausing"):
+                    break
+                sleep(0.02)
+            self.assertEqual(detail["status"], "complete", detail)
+            self.assertEqual(detail["preset"], "balanced")
+            self.assertEqual(detail["cloud_budget"]["attempted_stages"], [
+                "independent_proposals:0:independent-analyst", "synthesis",
+            ])
+            self.assertEqual(claude_calls, ["sonnet", "sonnet"])
+
+    def test_custom_workflow_rejects_cycles_and_over_budget_and_executes_valid_plan(self):
+        root = Path(self.enterContext(TemporaryDirectory(dir=Path.cwd())))
+        database = root / "council.sqlite3"
+        headers = {"Origin": ORIGIN}
+
+        def custom_recipe(*, local_limit=7, deps=None):
+            recipe = {
+                "agents": {
+                    "lead": {"role": "lead-architect", "provider": "ollama", "model": "gemma4:12b",
+                             "context_budget": 8192, "timeout": 30, "max_retries": 0},
+                    "alt": {"role": "independent-analyst", "provider": "ollama", "model": "gpt-oss:20b",
+                            "context_budget": 8192, "timeout": 30, "max_retries": 0},
+                    "rev": {"role": "critical-reviewer", "provider": "ollama", "model": "gpt-oss:20b",
+                            "context_budget": 8192, "timeout": 30, "max_retries": 0},
+                    "fix": {"role": "prompt-engineer", "provider": "ollama", "model": "gemma4:12b",
+                            "context_budget": 8192, "timeout": 30, "max_retries": 0},
+                    "syn": {"role": "synthesis-agent", "provider": "ollama", "model": "gemma4:12b",
+                            "context_budget": 8192, "timeout": 30, "max_retries": 0},
+                    "judge": {"role": "final-judge", "provider": "ollama", "model": "gpt-oss:20b",
+                              "context_budget": 8192, "timeout": 30, "max_retries": 0},
+                },
+                "proposals": ["lead", "alt"],
+                "rounds": [{"reviewer": "rev", "rebuttal": "lead", "reviser": "fix"}],
+                "synthesis": "syn",
+                "verification": ["judge"],
+                "limits": {"local_calls": local_limit, "cloud_calls": 0, "session_timeout": 210},
+            }
+            if deps is not None:
+                recipe["dependencies"] = deps
+            return recipe
+
+        def ollama(model="", **_kwargs):
+            provider = Mock()
+            provider.models.return_value = [{"name": "gemma4:12b"}, {"name": "gpt-oss:20b"}]
+
+            def generate(prompt, *, format_schema, **_kwargs):
+                fields = (format_schema or {}).get("properties", {})
+                if "findings" in fields:
+                    return Generation('{"findings":[]}', model, {})
+                if "assessments" in fields:
+                    return Generation(
+                        '{"assessments":[{"target_id":"task","status":"covered",'
+                        '"reason":"Checked.","quote":"Custom output."}]}',
+                        model, {},
+                    )
+                return Generation("Custom output.", model, {})
+
+            provider.generate.side_effect = generate
+            return provider
+
+        with TestClient(create_app(database, ollama=ollama), base_url=ORIGIN) as client:
+            cyclic = client.post(
+                START, headers=headers,
+                json={"preset": "custom", "task": "Test cycle.", "custom": custom_recipe(
+                    deps={"independent_proposals:0:lead": ["independent_proposals:0:lead"]},
+                )},
+            )
+            self.assertEqual(cyclic.status_code, 422)
+            self.assertIn("cycle", cyclic.json()["detail"].casefold())
+
+            over_budget = client.post(
+                START, headers=headers,
+                json={"preset": "custom", "task": "Test budget.", "custom": custom_recipe(local_limit=1)},
+            )
+            self.assertEqual(over_budget.status_code, 422)
+            self.assertIn("limit", over_budget.json()["detail"].casefold())
+
+            started = client.post(
+                START, headers=headers,
+                json={"preset": "custom", "task": "Run valid custom workflow.", "custom": custom_recipe()},
+            )
+            self.assertEqual(started.status_code, 202, started.text)
+            location = started.headers["Location"]
+            deadline = monotonic() + 5
+            detail = None
+            while monotonic() < deadline:
+                detail = client.get(location).json()
+                if detail["status"] not in ("running", "pausing"):
+                    break
+                sleep(0.02)
+            self.assertEqual(detail["status"], "complete", detail)
+            self.assertEqual(detail["preset"], "custom")
+            self.assertEqual(detail["final"], "Custom output.")
+
+            arch = client.post(
+                "/api/sessions", headers=headers,
+                json={
+                    "task": "Design modular service boundaries.",
+                    "model": "gemma4:12b",
+                    "mode": "local",
+                    "template": "architecture_design",
+                },
+            )
+            self.assertEqual(arch.status_code, 202, arch.text)
+            arch_loc = arch.headers["Location"]
+            deadline = monotonic() + 5
+            arch_detail = None
+            while monotonic() < deadline:
+                arch_detail = client.get(arch_loc).json()
+                if arch_detail["status"] not in ("running", "pausing"):
+                    break
+                sleep(0.02)
+            self.assertEqual(arch_detail["status"], "complete", arch_detail)
+            self.assertEqual(arch_detail["template"], "architecture_design")
 
     def test_preset_starts_and_exposes_a_completed_local_session(self):
         root = Path(self.enterContext(TemporaryDirectory(dir=Path.cwd())))
@@ -327,6 +542,7 @@ class WorkflowPlanApiTests(unittest.TestCase):
         with closing(sqlite3.connect(database)) as source, closing(sqlite3.connect(legacy_v11)) as target, target:
             source.backup(target)
             target.executescript("""
+                DROP TABLE session_council_configs;
                 DROP TABLE archived_steps;
                 DROP TABLE archived_executions;
                 ALTER TABLE execution_state DROP COLUMN rerun_started_at;

@@ -2,7 +2,7 @@ import json
 import re
 import unicodedata
 
-from .workflow import workflow_template
+from .workflow import WORKFLOW_TEMPLATES, workflow_template
 
 _SESSION_FIELDS = (
     "id", "task", "mode", "status", "created_at", "workflow_version", "local_model",
@@ -17,8 +17,9 @@ def build_export(session, checkpoints):
     execution_revision = session.get("execution", {}).get("execution_revision", 1)
     return {
         **{field: session[field] for field in _SESSION_FIELDS},
-        "template": workflow_template(session["workflow_version"]),
+        "template": workflow_template(session["workflow_version"], session.get("council_config")),
         **({"preset": session["preset"]} if "preset" in session else {}),
+        **({"council_config": session["council_config"]} if session.get("council_config") else {}),
         **({"execution_revision": execution_revision} if execution_revision > 1 else {}),
         **({"replacement": session["replacement"]} if session.get("replacement") else {}),
         "steps": checkpoints,
@@ -61,11 +62,13 @@ def render_export(data, format):
         return _json(data) + "\n"
     info = {"template": data["template"],
             **({"preset": data["preset"]} if "preset" in data else {}),
+            **({"council_config": data["council_config"]} if "council_config" in data else {}),
             **({"execution_revision": data["execution_revision"]} if "execution_revision" in data else {}),
             **({"replacement": data["replacement"]} if "replacement" in data else {}),
             **{field: data[field] for field in _SESSION_FIELDS if field not in ("task", "final", "requirement_history")}}
+    output_heading = WORKFLOW_TEMPLATES.get(data["template"], WORKFLOW_TEMPLATES["master_prompt"])["output_heading"]
     sections = [
-        ("Final answer" if data["template"] == "problem_solving" else "Final prompt", data["final"]),
+        (output_heading, data["final"]),
         ("Original task", data["task"]),
         ("Session", _json(info)),
         ("Requirements and revisions", _json(data["requirement_history"])),

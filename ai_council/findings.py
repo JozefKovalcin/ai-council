@@ -101,16 +101,59 @@ def parse_review(raw, inputs, *, sources=_SOURCES, citation_rejections=None):
     return validated
 
 
-def review_details(raw, inputs, *, quarantine=False):
+def review_details(raw, inputs, *, quarantine=False, sources=_SOURCES):
     rejected = [] if quarantine else None
-    valid = parse_review(raw, inputs, citation_rejections=rejected)
+    valid = parse_review(raw, inputs, sources=sources, citation_rejections=rejected)
     return {
         "findings": valid,
         **({"rejected_findings": [{**item, "round": 1} for item in rejected]} if rejected else {}),
     }
 
 
-def findings_report(steps, task, requirements, *, quarantine=False):
+def findings_report(steps, task, requirements, *, quarantine=False, council_config=None):
+    if council_config is not None:
+        proposal_stages = tuple(
+            step["stage"] for step in steps
+            if step["stage"] == "ollama_proposal" or step["stage"].startswith("cloud_proposal:")
+        )
+        review_steps = [
+            step for step in steps
+            if (step["stage"] == "cross_examination" or step["stage"].startswith("cloud_review:"))
+            and "findings" in step
+        ]
+        if not review_steps:
+            return {}
+        if requirements is None:
+            raise ProviderError("The approved revision for the stored review is missing.")
+        sources = ("task", *proposal_stages)
+        inputs = {"task": task, "requirements": requirements}
+        inputs.update({step["stage"]: step["text"] for step in steps if step["stage"] in proposal_stages})
+        all_findings = []
+        all_rejected = []
+        seen = set()
+        for review in review_steps:
+            try:
+                details = review_details(review["text"], inputs, quarantine=True, sources=sources)
+            except ProviderError as error:
+                raise ProviderError(f"The stored review is invalid. {error}") from None
+            if details["findings"] != review["findings"] or details.get("rejected_findings") != review.get("rejected_findings"):
+                raise ProviderError("The stored review does not match its saved findings.")
+            for item in details["findings"]:
+                key = (
+                    item["category"], item["severity"], item["source"], item["quote"],
+                    frozenset(item["requirement_ids"]), item["summary"], item["recommendation"],
+                )
+                if key in seen:
+                    continue
+                seen.add(key)
+                all_findings.append({**item, "id": f"F{len(all_findings) + 1:03}"})
+            if details.get("rejected_findings"):
+                all_rejected.extend(details["rejected_findings"])
+        return {
+            "findings": all_findings,
+            **({"rejected_findings": all_rejected} if all_rejected else {}),
+            "unresolved_assumptions": [item for item in all_findings if item["classification"] == "assumption"],
+        }
     review = next((step for step in steps if step["stage"] == "cross_examination" and "findings" in step), None)
     if review is None:
         return {}

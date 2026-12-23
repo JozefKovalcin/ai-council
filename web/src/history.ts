@@ -1,7 +1,91 @@
 import { useEffect, useState } from 'react'
 
-export const executablePresetNames = { local_only: 'Local Only', quick: 'Quick' } as const
+export const executablePresetNames = {
+  local_only: 'Local Only',
+  quick: 'Quick',
+  balanced: 'Balanced',
+  deep: 'Deep',
+  technical: 'Technical',
+  custom: 'Custom',
+} as const
 export type ExecutablePreset = keyof typeof executablePresetNames
+
+export type WorkflowTemplate =
+  | 'master_prompt'
+  | 'problem_solving'
+  | 'prompt_improvement'
+  | 'architecture_design'
+  | 'implementation_planning'
+  | 'code_review'
+  | 'research_analysis'
+
+export const workflowTemplateLabels: Record<WorkflowTemplate, string> = {
+  master_prompt: 'Master Prompt Engineering',
+  problem_solving: 'General Problem Solving',
+  prompt_improvement: 'Prompt Improvement',
+  architecture_design: 'Architecture Design',
+  implementation_planning: 'Implementation Planning',
+  code_review: 'Code Review',
+  research_analysis: 'Research and Analysis',
+}
+
+export const workflowOutputHeadings: Record<WorkflowTemplate, string> = {
+  master_prompt: 'Final prompt',
+  problem_solving: 'Final answer',
+  prompt_improvement: 'Improved prompt',
+  architecture_design: 'Architecture design',
+  implementation_planning: 'Implementation plan',
+  code_review: 'Code review report',
+  research_analysis: 'Research analysis',
+}
+
+export type CloudProviderId = 'codex' | 'claude' | 'gemini' | 'kimi'
+export type ProviderId = 'ollama' | CloudProviderId
+
+export const providerLabels: Record<string, string> = {
+  ollama: 'Ollama',
+  codex: 'Codex',
+  claude: 'Claude',
+  gemini: 'Gemini',
+  kimi: 'Kimi',
+  system: 'Workflow',
+}
+
+export type ProviderInfo = {
+  id: ProviderId
+  display_name: string
+  kind: 'local' | 'cloud'
+  destination: string
+  status: string
+  version: string | null
+  default_model: string | null
+  models: string[]
+  supports_reasoning_effort: boolean
+}
+
+export type ProvidersResponse = {
+  local_models: string[]
+  providers: ProviderInfo[]
+}
+
+export type BrainSelection = {
+  provider: ProviderId
+  model?: string | null
+  reasoning_effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra' | null
+}
+
+export type CouncilMemberConfig = {
+  provider: CloudProviderId
+  model?: string | null
+  role: 'proposer' | 'reviewer'
+  reasoning_effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra' | null
+}
+
+export type CouncilConfig = {
+  template: 'master_prompt' | 'problem_solving'
+  main_brain: BrainSelection
+  council_members: CouncilMemberConfig[]
+}
 
 export type Session = {
   id: string
@@ -11,8 +95,9 @@ export type Session = {
   local_model: string | null
   codex_model: string | null
   created_at: string
-  template: 'master_prompt' | 'problem_solving'
+  template: WorkflowTemplate
   preset: ExecutablePreset | null
+  council_config?: CouncilConfig | null
 }
 
 export type Checkpoint = {
@@ -127,6 +212,9 @@ export function useHistoryRequest<T>(url: string | null, revision: number, follo
 function routeFromHash() {
   if (window.location.hash === '#dashboard') return 'dashboard'
   if (window.location.hash === '#new') return 'new'
+  if (window.location.hash === '#workflows') return 'workflows'
+  if (window.location.hash === '#benchmarks') return 'benchmarks'
+  if (window.location.hash === '#diagnostics') return 'diagnostics'
   if (window.location.hash === '#agents') return 'agents'
   if (window.location.hash === '#models') return 'models'
   if (window.location.hash === '#context') return 'context'

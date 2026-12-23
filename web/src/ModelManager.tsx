@@ -12,10 +12,28 @@ type InstalledModel = {
   quantization: string | null
   resident_vram_bytes: number | null
   resident_context: number | null
+  capacity_8k?: { status: string; measurement_basis: string; warnings: string[] }
+}
+type CapacityReport = {
+  model: string
+  context: number
+  status: string
+  measurement_basis: string
+  required_vram_bytes: number | null
+  required_ram_bytes: number | null
+  warnings: string[]
+  uncertainty_note: string
+  fallback_candidates: string[]
 }
 type Inventory = {
   models: InstalledModel[]
-  providers: { id: string; status: string; version: string | null }[]
+  providers: {
+    id: string
+    status: string
+    version: string | null
+    display_name?: string
+    models?: string[]
+  }[]
   downloadable: { name: string; download_bytes_estimate: number }[]
   disk_free_bytes: number | null
   hardware: {
@@ -60,11 +78,26 @@ const changeLabels = {
 const labels: Record<string, string> = {
   ollama: 'Ollama',
   codex: 'Codex CLI',
+  claude: 'Claude Code CLI',
+  gemini: 'Gemini CLI',
+  kimi: 'Kimi CLI',
   available: 'Available',
   provider_unavailable: 'Unavailable',
   provider_authentication: 'Sign-in required',
   unsupported_capability: 'Unsupported version or capability',
   provider_timeout: 'Connection timed out',
+}
+const capacityLabels: Record<string, string> = {
+  fits: 'Fits GPU',
+  tight: 'Tight headroom',
+  gpu_cpu_offload: 'GPU + CPU offload',
+  exceeds_capacity: 'Exceeds capacity',
+  unknown: 'Unknown',
+}
+const basisLabels: Record<string, string> = {
+  measured_rx9070xt_baseline: 'Measured RX 9070 XT baseline',
+  estimated_from_disk_size: 'Estimated from disk size',
+  unknown: 'Unknown footprint',
 }
 const decimal = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 })
 const size = (value: number | null) => value === null ? 'Unknown' : `${decimal.format(value / 2 ** 30)} GiB`
@@ -88,6 +121,7 @@ function errorText(reason: unknown) {
 
 function ModelProfile({ model, disabled }: { model: InstalledModel; disabled: boolean }) {
   const [detail, setDetail] = useState<Details | null>(null)
+  const [capacity, setCapacity] = useState<CapacityReport | null>(null)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [busy, setBusy] = useState('')
@@ -102,6 +136,20 @@ function ModelProfile({ model, disabled }: { model: InstalledModel; disabled: bo
     )
     return () => controller.abort()
   }, [model.name, reload])
+
+  const selectedContext = detail?.settings.context
+  useEffect(() => {
+    if (selectedContext === undefined) return
+    const controller = new AbortController()
+    request<CapacityReport>(
+      `/capacity?model=${encodeURIComponent(model.name)}&context=${selectedContext}`,
+      { signal: controller.signal },
+    ).then(
+      setCapacity,
+      () => { if (!controller.signal.aborted) setCapacity(null) },
+    )
+    return () => controller.abort()
+  }, [model.name, selectedContext])
 
   function editSetting<K extends keyof Settings>(name: K, value: Settings[K]) {
     setDetail((previous) => previous ? { ...previous, settings: { ...previous.settings, [name]: value } } : previous)
@@ -152,6 +200,19 @@ function ModelProfile({ model, disabled }: { model: InstalledModel; disabled: bo
               {detail.capabilities.structured_output ? 'JSON Schema output. ' : ''}
               Model context limit {detail.capabilities.context_limit?.toLocaleString() ?? 'unknown'}.
             </p>
+            {capacity && (
+              <div className="form-note" aria-label="Memory capacity assessment">
+                <strong>Capacity ({capacity.context.toLocaleString()} tokens): {capacityLabels[capacity.status] ?? capacity.status}</strong>
+                {' · '}{basisLabels[capacity.measurement_basis] ?? capacity.measurement_basis}
+                {capacity.required_vram_bytes !== null && ` · VRAM ~${size(capacity.required_vram_bytes)}`}
+                {capacity.required_ram_bytes !== null && ` · RAM ~${size(capacity.required_ram_bytes)}`}
+                {capacity.warnings.map((warning, idx) => <span key={idx} className="block">{warning}</span>)}
+                <span className="block">{capacity.uncertainty_note}</span>
+                {capacity.fallback_candidates.length > 0 && (
+                  <span className="block">Smaller fallback candidates: {capacity.fallback_candidates.join(', ')}</span>
+                )}
+              </div>
+            )}
             <div className="form-fields">
               <label>Smoke-test context
                 <select value={detail.settings.context} onChange={(event) => editSetting('context', Number(event.target.value))}>
@@ -281,9 +342,12 @@ export function ModelManager() {
           <div className="grid gap-4 p-4">
             <ul aria-label="Provider status">
               {inventory.providers.map((provider) => <li key={provider.id}>
-                <strong>{labels[provider.id] ?? provider.id}</strong>
+                <strong>{labels[provider.id] ?? provider.display_name ?? provider.id}</strong>
                 {' · '}{labels[provider.status] ?? 'Check connection'}
                 {provider.version ? ` · ${provider.version}` : ''}
+                {provider.models && provider.models.length > 0 && (
+                  <small className="block form-note">Models: {provider.models.join(', ')}</small>
+                )}
               </li>)}
             </ul>
             <div className="overflow-x-auto">
@@ -292,11 +356,13 @@ export function ModelManager() {
                   <thead><tr>
                     <th scope="col">Installed model</th><th scope="col">Quantization</th>
                     <th scope="col">On disk</th><th scope="col">Ollama resident VRAM</th>
+                    <th scope="col">Capacity (8K)</th>
                   </tr></thead>
                   <tbody>{inventory.models.map((row) => <tr key={row.name}>
                     <th scope="row">{row.name}{row.parameters && <small className="block">{row.parameters}</small>}</th>
                     <td>{row.quantization ?? 'Unknown'}</td>
                     <td>{size(row.disk_bytes)}</td><td>{size(row.resident_vram_bytes)}</td>
+                    <td>{row.capacity_8k ? (capacityLabels[row.capacity_8k.status] ?? row.capacity_8k.status) : 'Unknown'}</td>
                   </tr>)}</tbody>
                 </table>
               ) : <p>No installed local models were discovered.</p>}

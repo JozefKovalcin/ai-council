@@ -333,3 +333,79 @@ class RunApiTests(unittest.TestCase):
         completed = self.client.get(location).json()
         self.assertEqual(completed["status"], "complete")
         self.assertFalse(completed["recovery_required"])
+
+    def test_opt_in_smaller_fallback_recovers_from_oom_and_keeps_full_context(self):
+        gib = 2 ** 30
+        seen_calls = []
+
+        class OomOllama:
+            def __init__(self, model="", *, timeout=120, context=8192, check_cancelled=None):
+                self.model = model
+                self.context = context
+
+            def models(self):
+                return [
+                    {"name": "gpt-oss:20b", "size": int(12.85 * gib)},
+                    {"name": "gemma4:12b", "size": int(7.47 * gib)},
+                ]
+
+            def generate(self, prompt, *, format_schema=None, on_text=None):
+                seen_calls.append((self.model, self.context))
+                if self.model == "gpt-oss:20b":
+                    raise ProviderError(
+                        "Ollama ran out of memory for this model and context.",
+                        code="resource_exhausted", retryable=False, outcome="failed",
+                    )
+                if format_schema is not None and "assessments" in format_schema.get("properties", {}):
+                    return Generation(
+                        '{"assessments":[{"target_id":"task","status":"covered","reason":"ok","quote":"Fallback final."}]}',
+                        self.model, {},
+                    )
+                if format_schema is not None:
+                    return Generation('{"findings":[]}', self.model, {})
+                return Generation("Fallback final.", self.model, {})
+
+        hw = {
+            "ram_bytes": 32 * gib,
+            "available_ram_bytes": 24 * gib,
+            "display_adapters": [{"name": "RX 9070 XT", "dedicated_vram_bytes": 16 * gib}],
+        }
+        with patch("ai_council.local_runs.hardware_inventory", return_value=hw):
+            app = create_app(self.database, ollama=OomOllama)
+            with TestClient(app, base_url=ORIGIN) as client:
+                # Without opt-in, OOM must fail closed without switching models.
+                r1 = client.post(
+                    "/api/sessions", headers={"Origin": ORIGIN},
+                    json={"task": TASK, "model": "gpt-oss:20b", "context": 8192},
+                )
+                self.assertEqual(r1.status_code, 202)
+                loc1 = r1.headers["location"]
+                deadline = monotonic() + 5
+                d1 = None
+                while monotonic() < deadline:
+                    d1 = client.get(loc1).json()
+                    if d1["status"] not in ("running", "pausing"):
+                        break
+                    sleep(0.02)
+                self.assertEqual(d1["status"], "failed")
+                self.assertEqual(seen_calls, [("gpt-oss:20b", 8192)])
+
+                seen_calls.clear()
+                # With opt-in, OOM switches to gemma4:12b at the exact same 8192 context.
+                r2 = client.post(
+                    "/api/sessions", headers={"Origin": ORIGIN},
+                    json={"task": TASK, "model": "gpt-oss:20b", "context": 8192, "allow_smaller_fallback": True},
+                )
+                self.assertEqual(r2.status_code, 202)
+                loc2 = r2.headers["location"]
+                deadline = monotonic() + 5
+                d2 = None
+                while monotonic() < deadline:
+                    d2 = client.get(loc2).json()
+                    if d2["status"] not in ("running", "pausing"):
+                        break
+                    sleep(0.02)
+                self.assertEqual(d2["status"], "complete", d2)
+                self.assertEqual(seen_calls[0], ("gpt-oss:20b", 8192))
+                self.assertTrue(all(ctx == 8192 for _m, ctx in seen_calls))
+                self.assertEqual(d2["steps"][0]["model"], "gemma4:12b")

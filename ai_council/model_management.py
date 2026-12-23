@@ -14,7 +14,11 @@ from threading import Lock, Timer
 from time import monotonic
 import unicodedata
 
-from .providers import Codex, Ollama, ProviderError, find_codex
+from .capacity import assess_capacity
+from .providers import (
+    CLOUD_PROVIDERS, CLOUD_PROVIDER_SPECS, Codex, Ollama, ProviderError,
+    check_cloud_provider_health, find_codex,
+)
 from .workload import WorkloadBusy, local_workload
 
 
@@ -245,11 +249,12 @@ def _change_model(action, model):
 
 class ModelManager:
     def __init__(
-        self, database, *, ollama=Ollama, codex_health=_codex_health,
+        self, database, *, ollama=Ollama, codex_health=_codex_health, cloud_health=None,
         hardware=hardware_inventory, free_space=_model_disk_free, change_model=_change_model,
     ):
         self.ollama = ollama
         self.codex_health = codex_health
+        self.cloud_health = dict(cloud_health) if cloud_health is not None else {}
         self.hardware = hardware
         self.free_space = free_space
         self.change_model = change_model
@@ -261,9 +266,37 @@ class ModelManager:
     def _installed(self):
         return {row["name"]: row for row in self.ollama(timeout=5).models() if _local_entry(row)}
 
+    def _cloud_provider_status(self, provider_id):
+        spec = CLOUD_PROVIDER_SPECS[provider_id]
+        if provider_id in self.cloud_health:
+            probe = self.cloud_health[provider_id]
+        elif provider_id == "codex":
+            probe = self.codex_health
+        else:
+            probe = lambda: check_cloud_provider_health(provider_id, timeout=5)
+        try:
+            version = _version(probe().version)
+            status = "available"
+        except ProviderError as error:
+            status = error.code
+            version = None
+        except OSError:
+            status = "provider_unavailable"
+            version = None
+        return {
+            "id": provider_id,
+            "display_name": spec.display_name,
+            "destination": spec.destination,
+            "default_model": spec.default_model,
+            "models": list(spec.models),
+            "supports_reasoning_effort": "reasoning_effort" in spec.settings,
+            "status": status,
+            "version": version,
+        }
+
     def inventory(self):
         ollama = self.ollama(timeout=5)
-        local = {"id": "ollama", "status": "available", "version": None}
+        local = {"id": "ollama", "display_name": "Ollama", "status": "available", "version": None}
         try:
             models = {row["name"]: row for row in ollama.models() if _local_entry(row)}
         except ProviderError as error:
@@ -273,29 +306,42 @@ class ModelManager:
         if local["status"] == "available":
             try:
                 local["version"] = _version(ollama.health().version)
-            except ProviderError:
+            except (ProviderError, AttributeError):
                 pass
             try:
                 resident = {row["name"]: row for row in ollama.running_models() if _local_entry(row)}
-            except ProviderError:
+            except (ProviderError, AttributeError):
                 pass
-        try:
-            version = _version(self.codex_health().version)
-            cloud = {"id": "codex", "status": "available", "version": version}
-        except ProviderError as error:
-            cloud = {"id": "codex", "status": error.code, "version": None}
-        except OSError:
-            cloud = {"id": "codex", "status": "provider_unavailable", "version": None}
+        providers = [local, *(self._cloud_provider_status(pid) for pid in CLOUD_PROVIDERS)]
+        hardware = self.hardware()
+        installed_list = list(models.values())
         names = sorted(models)
+        public_models = []
+        for name in names:
+            item = _public_model(models[name], resident.get(name, {}))
+            assessment = assess_capacity(name, 8192, installed_models=installed_list, hardware=hardware)
+            item["capacity_8k"] = {
+                "status": assessment["status"],
+                "measurement_basis": assessment["measurement_basis"],
+                "warnings": assessment["warnings"],
+            }
+            public_models.append(item)
         return {
-            "providers": [local, cloud], "hardware": self.hardware(), "disk_free_bytes": _count(self.free_space()),
-            "models": [_public_model(models[name], resident.get(name, {})) for name in names],
+            "providers": providers, "hardware": hardware, "disk_free_bytes": _count(self.free_space()),
+            "models": public_models,
             "downloadable": [
                 {"name": name, "download_bytes_estimate": size}
                 for name, size in DOWNLOAD_BYTES.items()
                 if name not in models and local["status"] == "available"
             ],
         }
+
+    def capacity(self, model: str, context: int = 8192) -> dict:
+        if type(context) is not int or context not in (8192, 16384):
+            raise ModelActionError("Select an 8,192 or 16,384 token context.", 422)
+        self._require_installed(model)
+        installed_list = list(self._installed().values())
+        return assess_capacity(model, context, installed_models=installed_list, hardware=self.hardware())
 
     def _require_installed(self, model):
         if not _local_tag(model) or model not in self._installed():

@@ -22,6 +22,7 @@ from threading import Lock
 from typing import Any, Iterator
 
 from ai_council.preset_run import preset_stage_key, preset_steps
+from ai_council.providers import CLOUD_PROVIDERS
 from ai_council.workflow import workflow_preset
 
 _ROUTE_PATTERNS = (
@@ -357,7 +358,7 @@ class PlatformMetrics:
         stage: str | None = None,
     ) -> None:
         safe_model = model or "unknown"
-        route = "cloud" if provider == "codex" else "local"
+        route = "cloud" if provider in CLOUD_PROVIDERS else "local"
         with self._lock:
             key = (("provider", provider), ("model", safe_model))
             self._live_generation_calls[key] = self._live_generation_calls.get(key, 0.0) + 1.0
@@ -388,7 +389,7 @@ class PlatformMetrics:
                 if isinstance(count, int) and count > 0:
                     tok_key = (("provider", provider), ("model", safe_model), ("direction", direction))
                     self._live_tokens[tok_key] = self._live_tokens.get(tok_key, 0.0) + count
-            if provider == "codex":
+            if provider in CLOUD_PROVIDERS:
                 in_rate = _env_float("AI_COUNCIL_CLOUD_INPUT_USD_PER_1M", _DEFAULT_CLOUD_INPUT_USD_PER_1M)
                 out_rate = _env_float("AI_COUNCIL_CLOUD_OUTPUT_USD_PER_1M", _DEFAULT_CLOUD_OUTPUT_USD_PER_1M)
                 cost = (input_tokens * in_rate + output_tokens * out_rate) / 1_000_000.0
@@ -700,7 +701,7 @@ def collect_sqlite_metrics(database: Path) -> _EmptySnapshot:
                         )
                     ekey = (("stage", stage), ("provider", provider), ("model", model))
                     snapshot.stage_executions[ekey] = snapshot.stage_executions.get(ekey, 0.0) + 1.0
-                    route = "cloud" if provider == "codex" else "local"
+                    route = "cloud" if provider in CLOUD_PROVIDERS else "local"
                     rkey = (("route", route), ("provider", provider), ("model", model))
                     snapshot.routing_calls[rkey] = snapshot.routing_calls.get(rkey, 0.0) + 1.0
 
@@ -724,7 +725,7 @@ def collect_sqlite_metrics(database: Path) -> _EmptySnapshot:
                             if isinstance(count, int) and count > 0:
                                 tkey = (("provider", provider), ("model", model), ("direction", direction))
                                 snapshot.tokens_total[tkey] = snapshot.tokens_total.get(tkey, 0.0) + count
-                        cost = (in_tok * in_rate + out_tok * out_rate) / 1_000_000.0 if provider == "codex" else 0.0
+                        cost = (in_tok * in_rate + out_tok * out_rate) / 1_000_000.0 if provider in CLOUD_PROVIDERS else 0.0
                         ckey = (("route", route), ("provider", provider), ("model", model))
                         snapshot.cost_usd[ckey] = snapshot.cost_usd.get(ckey, 0.0) + cost
 

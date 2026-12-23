@@ -220,6 +220,19 @@ class HistoryApiTests(unittest.TestCase):
         self.assertEqual(cross_origin.headers["cross-origin-resource-policy"], "same-origin")
         self.assertIn("frame-ancestors 'none'", cross_origin.headers["content-security-policy"])
 
+    def test_sessions_and_models_reject_cross_site_and_set_security_headers(self):
+        for path in ("/api/sessions", "/api/models"):
+            self.assertEqual(self.client.get(path, headers={"Sec-Fetch-Site": "cross-site"}).status_code, 403)
+            self.assertEqual(self.client.get(path, headers={"Origin": "http://evil.example"}).status_code, 403)
+        for path in ("/api/sessions", "/api/diagnostics"):
+            response = self.client.get(path)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.headers["cache-control"], "no-store")
+            self.assertEqual(response.headers["x-content-type-options"], "nosniff")
+            self.assertEqual(response.headers["referrer-policy"], "no-referrer")
+            self.assertEqual(response.headers["cross-origin-resource-policy"], "same-origin")
+            self.assertIn("default-src 'self'", response.headers["content-security-policy"])
+
 
 if __name__ == "__main__":
     unittest.main()

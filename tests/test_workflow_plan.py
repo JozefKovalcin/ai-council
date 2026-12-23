@@ -126,7 +126,7 @@ class WorkflowPlanTests(unittest.TestCase):
                     resolve_workflow_plan("custom", custom=recipe)
         recipe = custom_recipe()
         recipe["agents"]["alternate"]["model"] = "unreviewed-codex-model"
-        with self.assertRaisesRegex(ValueError, "reviewed Codex"):
+        with self.assertRaisesRegex(ValueError, "supported cloud model"):
             resolve_workflow_plan("custom", custom=recipe)
         for key, value in (
             ("local_calls", 33), ("cloud_calls", 7), ("session_timeout", 7201), ("cloud_calls", True),
@@ -158,6 +158,38 @@ class WorkflowPlanTests(unittest.TestCase):
             resolve_workflow_plan("custom")
         with self.assertRaises(ValueError):
             resolve_workflow_plan("quick", custom=custom_recipe())
+
+    def test_main_brain_override_updates_synthesis_and_supports_subscription_clis(self):
+        plan = resolve_workflow_plan("balanced", main_brain={"provider": "claude", "model": "sonnet"})
+        synthesis = next(s for s in plan.stages if s.node == "synthesis")
+        self.assertEqual((synthesis.provider, synthesis.model), ("claude", "sonnet"))
+        self.assertEqual(plan.planned_cloud_calls, 2)
+        with self.assertRaisesRegex(ValueError, "Ollama"):
+            resolve_workflow_plan("local_only", main_brain={"provider": "gemini", "model": "gemini-2.5-pro"})
+        recipe = custom_recipe()
+        recipe["agents"]["synthesizer"]["provider"] = "kimi"
+        recipe["agents"]["synthesizer"]["model"] = "kimi-k2.5"
+        custom_plan = resolve_workflow_plan("custom", custom=recipe)
+        self.assertEqual(custom_plan.planned_cloud_calls, 3)
+
+    def test_rejects_cyclic_and_self_referencing_custom_dependencies(self):
+        recipe = custom_recipe()
+        recipe["dependencies"] = {"independent_proposals:0:lead": ["independent_proposals:0:lead"]}
+        with self.assertRaisesRegex(ValueError, "cycle"):
+            resolve_workflow_plan("custom", custom=recipe)
+
+        recipe2 = custom_recipe()
+        recipe2["dependencies"] = {
+            "independent_proposals:0:lead": ["independent_proposals:0:alternate"],
+            "independent_proposals:0:alternate": ["independent_proposals:0:lead"],
+        }
+        with self.assertRaisesRegex(ValueError, "cycle"):
+            resolve_workflow_plan("custom", custom=recipe2)
+
+        recipe3 = custom_recipe()
+        recipe3["dependencies"] = {"independent_proposals:0:lead": ["synthesis:0:synthesizer"]}
+        with self.assertRaisesRegex(ValueError, "cycle"):
+            resolve_workflow_plan("custom", custom=recipe3)
         with self.assertRaises(ValueError):
             resolve_workflow_plan("unknown")
 

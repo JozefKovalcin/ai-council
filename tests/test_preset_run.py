@@ -45,6 +45,71 @@ class PresetRunTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "reviewed 8,192"):
             preset_plan(context=16384, preset="quick")
 
+    def test_balanced_deep_and_technical_execute_with_main_brain_override(self):
+        for preset in ("balanced", "deep", "technical"):
+            with self.subTest(preset=preset):
+                steps = []
+                seen_providers = []
+                main_brain = {"provider": "claude", "model": "sonnet"}
+
+                def dispatch(stage, prompt, schema, timeout):
+                    seen_providers.append((preset_stage_key(stage), stage.provider, stage.model))
+                    result, attempt = self._empty_review_dispatch(stage, prompt, schema, timeout)
+                    return result, attempt if stage.provider == "ollama" else None
+
+                report = run_local_preset(
+                    _TASK, dispatch, checkpoint=steps.append, preset=preset, main_brain=main_brain,
+                )
+                keys = [step["stage"] for step in steps]
+                self.assertEqual(len(keys), len(set(keys)))
+                self.assertEqual(keys[-1], "final_verification")
+                synthesis = next(step for step in steps if step["stage"] == "synthesis")
+                self.assertEqual((synthesis["provider"], synthesis["model"]), ("claude", "sonnet"))
+                self.assertEqual(report["final_verification"]["status"], "covered")
+                self.assertEqual(
+                    preset_report(steps, _TASK, (), preset=preset, main_brain=main_brain),
+                    report,
+                )
+                if preset == "deep":
+                    self.assertIn("final_verification:0:evidence-verifier", keys)
+
+    def test_custom_workflow_executes_locally_and_with_multi_cloud_agents(self):
+        custom = {
+            "agents": {
+                "lead": {"role": "lead-architect", "provider": "ollama", "model": "gemma4:12b",
+                         "context_budget": 8192, "timeout": 30, "max_retries": 0},
+                "alt": {"role": "independent-analyst", "provider": "gemini", "model": "gemini-2.5-pro",
+                        "context_budget": 8192, "timeout": 30, "max_retries": 0},
+                "rev": {"role": "critical-reviewer", "provider": "ollama", "model": "gpt-oss:20b",
+                        "context_budget": 8192, "timeout": 30, "max_retries": 0},
+                "fix": {"role": "prompt-engineer", "provider": "ollama", "model": "gemma4:12b",
+                        "context_budget": 8192, "timeout": 30, "max_retries": 0},
+                "syn": {"role": "synthesis-agent", "provider": "claude", "model": "sonnet",
+                        "context_budget": 8192, "timeout": 30, "max_retries": 0},
+                "judge": {"role": "final-judge", "provider": "ollama", "model": "gpt-oss:20b",
+                          "context_budget": 8192, "timeout": 30, "max_retries": 0},
+            },
+            "proposals": ["lead", "alt"],
+            "rounds": [{"reviewer": "rev", "rebuttal": "lead", "reviser": "fix"}],
+            "synthesis": "syn",
+            "verification": ["judge"],
+            "limits": {"local_calls": 5, "cloud_calls": 2, "session_timeout": 210},
+        }
+        steps = []
+        calls = []
+
+        def dispatch(stage, prompt, schema, timeout):
+            calls.append((stage.provider, stage.model, preset_stage_key(stage)))
+            result, attempt = self._empty_review_dispatch(stage, prompt, schema, timeout)
+            return result, attempt if stage.provider == "ollama" else None
+
+        report = run_local_preset(_TASK, dispatch, checkpoint=steps.append, preset="custom", custom=custom)
+        self.assertEqual(report["final_verification"]["status"], "covered")
+        self.assertEqual(steps[-1]["stage"], "final_verification")
+        self.assertIn(("gemini", "gemini-2.5-pro", "independent_proposals:0:alt"), calls)
+        self.assertIn(("claude", "sonnet", "synthesis"), calls)
+        self.assertEqual(preset_report(steps, _TASK, (), preset="custom", custom=custom), report)
+
     def test_rerun_impact_follows_data_edges_and_keeps_plan_order(self):
         keys = [preset_stage_key(stage) for stage in preset_steps()]
         lead, analyst, review = keys[:3]

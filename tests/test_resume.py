@@ -232,6 +232,7 @@ class ResumeTests(unittest.TestCase):
             before = store.get(session)
         with sqlite3.connect(self.path) as old:
             old.executescript("""
+                DROP TABLE session_council_configs;
                 DROP TABLE archived_steps;
                 DROP TABLE archived_executions;
                 DROP TABLE rerun_drafts;
