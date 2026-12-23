@@ -673,7 +673,10 @@ class SessionStore:
                 raise ValueError("The Local Only preset requires a pinned local budget and no Codex settings.")
             context = _DEFAULT_PRESET_CONTEXT if context is None else context
             main_brain = council_config.get("main_brain") if isinstance(council_config, dict) else None
-            plan = preset_plan(context=context, preset=preset, main_brain=main_brain)
+            current_catalog = self._catalog_for_revision(None)
+            plan = preset_plan(
+                context=context, preset=preset, main_brain=main_brain, agent_catalog=current_catalog,
+            )
             if preset != "local_only":
                 synthesis = next(stage for stage in plan.stages if stage.node == "synthesis")
                 expected_cloud_model = (
@@ -851,8 +854,9 @@ class SessionStore:
 
                 preset_context = state["context"]
                 replacement = saved.get("replacement")
+                pinned_catalog = self._catalog_for_revision(saved.get("agent_catalog_revision"))
                 if saved["rerun_plan_digest"] != self._rerun_graph_digest(
-                    asdict(preset_plan(context=preset_context, replacement=replacement)),
+                    asdict(preset_plan(context=preset_context, replacement=replacement, agent_catalog=pinned_catalog)),
                 ):
                     raise ValueError("The saved rerun plan differs from the current workflow definition.")
                 inherited_steps = saved["inherited_steps"]
@@ -862,7 +866,8 @@ class SessionStore:
                 )
                 validate_preset_inheritance(
                     saved["task"], inherited_steps, requirements=(saved["registry"] or {}).get("entries", ()),
-                    project_context=self.context_for_session(session_id), context=preset_context, replacement=replacement,
+                    project_context=self.context_for_session(session_id), context=preset_context,
+                    replacement=replacement, agent_catalog=pinned_catalog,
                 )
             saved["pending_cloud_stages"] = pending
             self.connection.execute("UPDATE sessions SET status='running', error=NULL WHERE id=?", (session_id,))
@@ -874,6 +879,14 @@ class SessionStore:
             self._event(session_id, "session_resumed")
         with self._active_session(session_id, owner, local_budget_pinned=local_usage["limit"] is not None) as checkpoint:
             yield saved, checkpoint
+
+    def _catalog_for_revision(self, revision: int | None) -> list[dict] | None:
+        if self.schema_version < 8:
+            return None
+        try:
+            return self.agents.get(revision)["agents"]
+        except ValueError:
+            return None
 
     def _execution(self, session_id):
         if self.schema_version == 5:
@@ -954,7 +967,10 @@ class SessionStore:
                 "SELECT coalesce(max(id), 1) + 1 FROM rerun_drafts WHERE session_id=?", (session_id,),
             ).fetchone()[0]
             preset_context = _DEFAULT_PRESET_CONTEXT if execution["context"] is None else execution["context"]
-            graph = asdict(preset_plan(context=preset_context, replacement=source.get("replacement")))
+            pinned_catalog = self._catalog_for_revision(source.get("agent_catalog_revision"))
+            graph = asdict(preset_plan(
+                context=preset_context, replacement=source.get("replacement"), agent_catalog=pinned_catalog,
+            ))
             payload = {
                 "retained": retained, "invalidated": invalidated,
                 "graph": graph, "graph_fingerprint": self._rerun_graph_digest(graph),
@@ -1020,9 +1036,12 @@ class SessionStore:
         retained, invalidated = preset_rerun_impact(draft["stage"])
         preset_context = execution["context"]
         replacement = source.get("replacement")
+        pinned_catalog = self._catalog_for_revision(source.get("agent_catalog_revision"))
         if replacement is not None and replacement["stage"] in invalidated:
             raise ValueError("This rerun would invalidate the approved replacement stage.")
-        graph_digest = self._rerun_graph_digest(asdict(preset_plan(context=preset_context, replacement=replacement)))
+        graph_digest = self._rerun_graph_digest(asdict(preset_plan(
+            context=preset_context, replacement=replacement, agent_catalog=pinned_catalog,
+        )))
         if (
             draft["retained"] != retained or draft["invalidated"] != invalidated
             or draft.get("replacement") != replacement or draft.get("replacement_source") != source.get("replacement_source")
@@ -1036,7 +1055,8 @@ class SessionStore:
         self.require_local_budget({**source, "inherited_steps": inherited_steps, "steps": []})
         validate_preset_inheritance(
             source["task"], inherited_steps, requirements=(source["registry"] or {}).get("entries", ()),
-            project_context=self.context_for_session(session_id), context=preset_context, replacement=replacement,
+            project_context=self.context_for_session(session_id), context=preset_context,
+            replacement=replacement, agent_catalog=pinned_catalog,
         )
         return source, inherited_steps
 
@@ -1093,7 +1113,8 @@ class SessionStore:
             "SELECT owner FROM execution_state WHERE session_id=?", (session_id,),
         ).fetchone()["owner"] is not None:
             raise ValueError("The failed execution still has an active owner or reservation.")
-        stages = preset_plan(context=execution["context"]).stages
+        pinned_catalog = self._catalog_for_revision(source.get("agent_catalog_revision"))
+        stages = preset_plan(context=execution["context"], agent_catalog=pinned_catalog).stages
         if len(source["steps"]) >= len(stages):
             raise ValueError("The execution has no pending Local Only stage.")
         failed = stages[len(source["steps"])]
@@ -1139,10 +1160,12 @@ class SessionStore:
         execution = source["execution"]
         context = execution["context"]
         replacement = {"stage": stage, "model": model}
-        plan = preset_plan(context=context, replacement=replacement)
+        pinned_catalog = self._catalog_for_revision(source.get("agent_catalog_revision"))
+        plan = preset_plan(context=context, replacement=replacement, agent_catalog=pinned_catalog)
         validate_preset_inheritance(
             source["task"], inherited, requirements=(source["registry"] or {}).get("entries", ()),
-            project_context=self.context_for_session(session_id), context=context, replacement=replacement,
+            project_context=self.context_for_session(session_id), context=context,
+            replacement=replacement, agent_catalog=pinned_catalog,
         )
         graph = asdict(plan)
         draft = {
@@ -1807,9 +1830,16 @@ class SessionStore:
             preset_context = _DEFAULT_PRESET_CONTEXT if execution["context"] is None else execution["context"]
             main_brain = council_config.get("main_brain") if isinstance(council_config, dict) else None
             custom_recipe = council_config.get("custom") if isinstance(council_config, dict) else None
+            pinned_catalog_row = self.connection.execute("""
+                SELECT catalog_revision FROM session_agent_catalog WHERE session_id=?
+            """, (session_id,)).fetchone() if self.schema_version >= 8 else None
+            pinned_catalog = (
+                self._catalog_for_revision(pinned_catalog_row["catalog_revision"])
+                if pinned_catalog_row is not None else None
+            )
             report = preset_report(
                 steps, row["task"], approved, context=preset_context, replacement=rerun.get("replacement"),
-                preset=preset, main_brain=main_brain, custom=custom_recipe,
+                preset=preset, main_brain=main_brain, custom=custom_recipe, agent_catalog=pinned_catalog,
             )
         else:
             configurable = row["workflow_version"] == CONFIGURABLE_COUNCIL_WORKFLOW

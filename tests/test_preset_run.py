@@ -507,3 +507,54 @@ class PresetRunTests(unittest.TestCase):
         self.assertNotIn("converged_at_round", report)
         self.assertEqual(report["final_verification"]["status"], "covered")
         self.assertEqual(preset_report(steps, _TASK, ()), report)
+
+    def test_agent_catalog_overrides_preset_routing_and_instructions(self):
+        from ai_council.agents import default_agents
+
+        catalog = default_agents()
+        # Lead architect customized to gpt-oss:20b + custom instruction + timeout 60.
+        # Synthesis agent customized to cloud claude (must be ignored by Local Only).
+        catalog = [
+            {
+                **entry,
+                "model": "gpt-oss:20b",
+                "timeout": 60,
+                "instructions": "Always list rollback criteria.",
+            } if entry["id"] == "lead-architect" else (
+                {**entry, "provider": "claude", "model": "sonnet"} if entry["id"] == "synthesis-agent" else entry
+            )
+            for entry in catalog
+        ]
+        local_plan = preset_plan(8192, preset="local_only", agent_catalog=catalog)
+        self.assertEqual(local_plan.planned_cloud_calls, 0)
+        self.assertEqual(local_plan.stages[0].model, "gpt-oss:20b")
+        self.assertEqual(local_plan.stages[0].timeout, 60)
+        synth_local = next(stage for stage in local_plan.stages if stage.node == "synthesis")
+        self.assertEqual(synth_local.provider, "ollama")
+
+        # Hybrid preset honors catalog cloud synthesis, while explicit main_brain wins over catalog.
+        balanced_from_catalog = preset_plan(8192, preset="balanced", agent_catalog=catalog)
+        synth_cat = next(stage for stage in balanced_from_catalog.stages if stage.node == "synthesis")
+        self.assertEqual((synth_cat.provider, synth_cat.model), ("claude", "sonnet"))
+
+        balanced_explicit = preset_plan(
+            8192, preset="balanced", agent_catalog=catalog,
+            main_brain={"provider": "gemini", "model": "gemini-2.5-pro"},
+        )
+        synth_exp = next(stage for stage in balanced_explicit.stages if stage.node == "synthesis")
+        self.assertEqual((synth_exp.provider, synth_exp.model), ("gemini", "gemini-2.5-pro"))
+
+        seen_prompts = []
+
+        def dispatch(stage, prompt, schema, timeout):
+            seen_prompts.append((stage.id, stage.model, timeout, prompt))
+            return self._empty_review_dispatch(stage, prompt, schema, timeout)
+
+        steps = []
+        run_local_preset(_TASK, dispatch, checkpoint=steps.append, agent_catalog=catalog)
+        lead_stage, lead_model, lead_timeout, lead_prompt = seen_prompts[0]
+        self.assertEqual(lead_stage, "independent_proposals:0:lead-architect")
+        self.assertEqual(lead_model, "gpt-oss:20b")
+        self.assertGreater(lead_timeout, 55)
+        self.assertLessEqual(lead_timeout, 60)
+        self.assertIn("Always list rollback criteria.", lead_prompt)

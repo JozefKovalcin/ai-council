@@ -198,3 +198,36 @@ class CouncilTests(unittest.TestCase):
                     "cloud_usage": None, "local_usage": None,
                 }, "markdown")
                 self.assertIn(f"## {heading}", rendered)
+
+    def test_agent_catalog_injects_role_instructions_and_generation_options(self):
+        from ai_council.agents import default_agents
+
+        catalog = [
+            {
+                **entry,
+                "instructions": "Cite edge cases explicitly.",
+                "generation": {"temperature": 0.1},
+            } if entry["id"] == "lead-architect" else (
+                {**entry, "instructions": "Include concrete acceptance checks."} if entry["id"] == "synthesis-agent"
+                else entry
+            )
+            for entry in default_agents()
+        ]
+        captured_options = []
+        captured_prompts = []
+
+        class OptionsProvider:
+            def __init__(self, *outputs):
+                self._outputs = iter(outputs)
+
+            def generate(self, prompt, *, format_schema=None, options=None):
+                captured_prompts.append(json.loads(prompt))
+                captured_options.append(options)
+                return Generation(next(self._outputs), "fixture", {})
+
+        local = OptionsProvider("draft", '{"findings":[]}', "final prompt")
+        run_council("Design a CSV checker.", local, agent_catalog=catalog)
+        self.assertIn("Cite edge cases explicitly.", captured_prompts[0]["instructions"])
+        self.assertEqual(captured_options[0], {"temperature": 0.1})
+        self.assertIsNone(captured_options[1])
+        self.assertIn("Include concrete acceptance checks.", captured_prompts[2]["instructions"])

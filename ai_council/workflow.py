@@ -4,6 +4,7 @@ import json
 from time import monotonic
 import unicodedata
 
+from .agents import append_role_instructions, catalog_overrides, role_for_stage
 from .final_verification import VERIFICATION_SCHEMA, parse_verification, verification_targets
 from .findings import REVIEW_SCHEMA, findings_report, review_details
 from .providers import (
@@ -237,21 +238,25 @@ def _preset_custom(council_config):
     return None
 
 
-def stage_provider_map(hybrid, workflow_version=LEGACY_WORKFLOW, council_config=None):
+def stage_provider_map(hybrid, workflow_version=LEGACY_WORKFLOW, council_config=None, agent_catalog=None):
     """Map every stage in execution order to its provider, model, and reasoning effort."""
+    overrides = catalog_overrides(agent_catalog)
     preset = workflow_preset(workflow_version)
     if preset is not None:
         from .preset_run import preset_stage_key, preset_steps
 
         stages = preset_steps(
             preset=preset, main_brain=_preset_main_brain(council_config), custom=_preset_custom(council_config),
+            agent_catalog=agent_catalog,
         )
-        return {
-            preset_stage_key(stage): {
-                "provider": stage.provider, "model": stage.model, "reasoning_effort": None,
+        mapping = {}
+        for stage in stages:
+            override = overrides.get(stage.role) or overrides.get(stage.agent_slot) or {}
+            effort = (override.get("generation") or {}).get("reasoning_effort") if stage.provider == "codex" else None
+            mapping[preset_stage_key(stage)] = {
+                "provider": stage.provider, "model": stage.model, "reasoning_effort": effort,
             }
-            for stage in stages
-        }
+        return mapping
     if workflow_version == CONFIGURABLE_COUNCIL_WORKFLOW:
         if council_config is None:
             raise ValueError("A configurable council workflow requires its saved council configuration.")
@@ -303,20 +308,21 @@ def workflow_preset(workflow_version):
     return _WORKFLOW_PRESETS.get(workflow_version)
 
 
-def stage_order(hybrid, workflow_version=LEGACY_WORKFLOW, council_config=None):
+def stage_order(hybrid, workflow_version=LEGACY_WORKFLOW, council_config=None, agent_catalog=None):
     if workflow_version == CONFIGURABLE_COUNCIL_WORKFLOW:
         if council_config is None:
             raise ValueError("A configurable council workflow requires its saved council configuration.")
         expected_hybrid = council_uses_cloud(council_config)
         if hybrid != expected_hybrid:
             raise ValueError("Session mode does not match the saved council configuration.")
-        return tuple(stage_provider_map(hybrid, workflow_version, council_config))
+        return tuple(stage_provider_map(hybrid, workflow_version, council_config, agent_catalog=agent_catalog))
     preset = workflow_preset(workflow_version)
     if preset is not None:
         from .preset_run import preset_stage_key, preset_steps
 
         stages = preset_steps(
             preset=preset, main_brain=_preset_main_brain(council_config), custom=_preset_custom(council_config),
+            agent_catalog=agent_catalog,
         )
         if preset == "custom":
             expected_hybrid = any(is_cloud_provider(stage.provider) for stage in stages)
@@ -337,14 +343,14 @@ def stage_order(hybrid, workflow_version=LEGACY_WORKFLOW, council_config=None):
     return (*proposals, "cross_examination", *revisions, "synthesis", *verification)
 
 
-def cloud_stage_order(hybrid, workflow_version, council_config=None):
+def cloud_stage_order(hybrid, workflow_version, council_config=None, agent_catalog=None):
     """Return the permitted cloud stages in approval and ledger order."""
     if workflow_version == CONFIGURABLE_COUNCIL_WORKFLOW:
         if council_config is None:
             raise ValueError("A configurable council workflow requires its saved council configuration.")
         if not hybrid:
             return ()
-        mapping = stage_provider_map(hybrid, workflow_version, council_config)
+        mapping = stage_provider_map(hybrid, workflow_version, council_config, agent_catalog=agent_catalog)
         return tuple(stage for stage, info in mapping.items() if is_cloud_provider(info["provider"]))
     if not hybrid:
         return ()
@@ -358,6 +364,7 @@ def cloud_stage_order(hybrid, workflow_version, council_config=None):
             preset_stage_key(stage)
             for stage in preset_steps(
                 preset=preset, main_brain=_preset_main_brain(council_config), custom=_preset_custom(council_config),
+                agent_catalog=agent_catalog,
             )
             if is_cloud_provider(stage.provider)
         )
@@ -498,21 +505,22 @@ def _review_schema_for_sources(sources):
 def run_council(task, local, cloud=None, preview_cloud=None, *, checkpoint=None, requirements=None,
                 completed_steps=(), before_cloud=None, before_local=None, workflow_version=LEGACY_WORKFLOW, hybrid=None,
                 on_stage=None, on_text=None, project_context=None, check_local_budget=None,
-                council_config=None, cloud_factory=None, local_factory=None):
+                council_config=None, cloud_factory=None, local_factory=None, agent_catalog=None):
     validate_task(task)
     if workflow_preset(workflow_version) is not None:
         raise ValueError("This workflow preset requires the preset runner.")
+    overrides = catalog_overrides(agent_catalog)
     configurable = workflow_version == CONFIGURABLE_COUNCIL_WORKFLOW
     if configurable:
         if council_config is None:
             raise ValueError("A configurable council workflow requires its saved council configuration.")
         hybrid = council_uses_cloud(council_config) if hybrid is None else hybrid
-        stage_providers = stage_provider_map(hybrid, workflow_version, council_config)
-        cloud_stages = cloud_stage_order(hybrid, workflow_version, council_config)
+        stage_providers = stage_provider_map(hybrid, workflow_version, council_config, agent_catalog=agent_catalog)
+        cloud_stages = cloud_stage_order(hybrid, workflow_version, council_config, agent_catalog=agent_catalog)
     else:
         hybrid = cloud is not None if hybrid is None else hybrid
-        stage_providers = stage_provider_map(hybrid, workflow_version)
-        cloud_stages = cloud_stage_order(hybrid, workflow_version)
+        stage_providers = stage_provider_map(hybrid, workflow_version, agent_catalog=agent_catalog)
+        cloud_stages = cloud_stage_order(hybrid, workflow_version, agent_catalog=agent_catalog)
     if project_context is not None and hybrid and project_context["scope"] != "cloud_allowed":
         raise ValueError("Local-only project context cannot enter a hybrid workflow.")
     if getattr(checkpoint, "local_budget_pinned", False) is True:
@@ -543,14 +551,23 @@ def run_council(task, local, cloud=None, preview_cloud=None, *, checkpoint=None,
             return local_factory(stage, info.get("model"))
         return local
 
+    def _override_for(stage):
+        role = role_for_stage(stage)
+        return overrides.get(role) if role is not None else None
+
     def run(stage, instructions, inputs, *, schema=None, validate=None, skip_text=None):
         if stage in saved:
             return saved[stage]
         if on_stage is not None:
             on_stage(stage)
+        override = _override_for(stage)
+        instructions = append_role_instructions(instructions, override)
         prompt = _stage_prompt(instructions, inputs, requirements is not None, context_items)
         use_cloud = stage in cloud_stages
         stage_provider = stage_providers[stage]["provider"]
+        local_options = (
+            override.get("generation") if (not use_cloud and override and override.get("generation")) else None
+        )
         local_attempt_id = None
         if use_cloud:
             if check_local_budget is not None:
@@ -571,14 +588,16 @@ def run_council(task, local, cloud=None, preview_cloud=None, *, checkpoint=None,
                     response = client.generate(prompt, format_schema=schema)
                 else:
                     response = client.generate(prompt)
-            elif on_text is not None:
-                response = _local_client_for(stage).generate(
-                    prompt, format_schema=schema, on_text=partial(on_text, stage),
-                )
-            elif schema is not None:
-                response = _local_client_for(stage).generate(prompt, format_schema=schema)
             else:
-                response = _local_client_for(stage).generate(prompt)
+                local_kwargs = {}
+                if on_text is not None:
+                    local_kwargs["format_schema"] = schema
+                    local_kwargs["on_text"] = partial(on_text, stage)
+                elif schema is not None:
+                    local_kwargs["format_schema"] = schema
+                if local_options is not None:
+                    local_kwargs["options"] = local_options
+                response = _local_client_for(stage).generate(prompt, **local_kwargs)
         except ProviderError as error:
             raise error.with_stage(stage) from None
         try:

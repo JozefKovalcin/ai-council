@@ -59,3 +59,32 @@ class AgentCatalogTests(unittest.TestCase):
             self.assertEqual(store.agents.replace(1, updated), 2)
             with self.assertRaises(ValueError):
                 store.agents.replace(2, [{**updated[0], "capabilities": ["generate", "stream_text"]}, *updated[1:]])
+
+    def test_catalog_overrides_empty_for_defaults_and_tracks_changes(self):
+        from ai_council.agents import append_role_instructions, catalog_overrides
+
+        defaults = default_agents()
+        self.assertEqual(catalog_overrides(None), {})
+        self.assertEqual(catalog_overrides(defaults), {})
+
+        modified = [dict(entry) for entry in defaults]
+        modified[0] = {
+            **modified[0],
+            "model": "gpt-oss:20b",
+            "instructions": "Always include rollback verification.",
+            "timeout": 90,
+            "retry_policy": {"max_retries": 1},
+            "generation": {"temperature": 0.2},
+        }
+        overrides = catalog_overrides(modified)
+        self.assertEqual(set(overrides), {"lead-architect"})
+        self.assertEqual(overrides["lead-architect"]["model"], "gpt-oss:20b")
+        self.assertEqual(overrides["lead-architect"]["provider"], "ollama")
+        self.assertEqual(overrides["lead-architect"]["timeout"], 90)
+        self.assertEqual(overrides["lead-architect"]["max_retries"], 1)
+        self.assertEqual(overrides["lead-architect"]["generation"], {"temperature": 0.2})
+        self.assertIn(
+            "Pinned role instructions (Lead Architect): Always include rollback verification.",
+            append_role_instructions("Base prompt.", overrides["lead-architect"]),
+        )
+        self.assertEqual(append_role_instructions("Base prompt.", None), "Base prompt.")

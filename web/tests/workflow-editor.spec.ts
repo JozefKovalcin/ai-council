@@ -29,5 +29,6 @@ test('runs a specialized Architecture Design template from New session', async (
   await page.getByRole('button', { name: 'Start local council' }).click()
   await expect(page.getByRole('heading', { name: task })).toBeVisible()
   await expect(page.getByRole('heading', { name: 'Architecture design' })).toBeVisible()
+  await expect(page.getByText('Agent catalog r1', { exact: true })).toBeVisible()
   await expect(page.getByRole('heading', { name: 'Final coverage' })).toBeVisible()
 })

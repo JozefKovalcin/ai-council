@@ -183,6 +183,7 @@ class SessionDetail(SessionSummary):
     converged_at_round: int | None = None
     execution: ExecutionDetails
     execution_elapsed_seconds: int | None = None
+    agent_catalog_revision: int | None = None
     replacement: ReplacementRoute | None = None
     resumable: bool = False
 
@@ -430,12 +431,23 @@ def local_budget_blocks_resume(session):
     return False
 
 
-def preset_expired(session):
+def _current_agent_catalog(database: Path):
+    try:
+        with open_history(database) as store:
+            if store is None or store.schema_version < 8:
+                return None
+            return store.agents.get()["agents"]
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, ProviderError):
+        return None
+
+
+def preset_expired(session, *, agent_catalog=None):
     preset = workflow_preset(session["workflow_version"])
     started_at = session.get("rerun_started_at") or session["created_at"]
     config = session.get("council_config") if isinstance(session.get("council_config"), dict) else {}
     return preset is not None and preset_seconds_remaining(
         started_at, preset=preset, main_brain=config.get("main_brain"), custom=config.get("custom"),
+        agent_catalog=agent_catalog,
     ) <= 0
 
 
@@ -638,11 +650,17 @@ def create_app(database: Path = DATABASE, *, web_build: Path = WEB_BUILD, ollama
                         raise ValueError("A built-in preset cannot include a custom recipe.")
                     if value.preset != "local_only" and value.context is not None:
                         raise ValueError("Select an explicit context only for Local Only.")
-                    plan = preset_plan(value.context or 8192, preset=value.preset, main_brain=brain_dict)
+                    plan = preset_plan(
+                        value.context or 8192, preset=value.preset, main_brain=brain_dict,
+                        agent_catalog=_current_agent_catalog(database),
+                    )
             else:
                 if value.context is not None:
                     raise ValueError("Select an explicit context only for Local Only.")
-                plan = resolve_workflow_plan(value.preset, custom=value.custom, main_brain=brain_dict)
+                plan = resolve_workflow_plan(
+                    value.preset, custom=value.custom, main_brain=brain_dict,
+                    agent_catalog=_current_agent_catalog(database),
+                )
         except ValueError as error:
             raise HTTPException(422, str(error)) from None
         return {"plan": asdict(plan), "execution_available": executable}
@@ -730,7 +748,10 @@ def create_app(database: Path = DATABASE, *, web_build: Path = WEB_BUILD, ollama
                 raise ValueError("Custom recipes require the Custom preset.")
             if brain_dict is not None and value.preset == "local_only":
                 raise ValueError("Local Only uses fixed local routing.")
-            preset_plan(value.context, preset=value.preset, main_brain=brain_dict)
+            plan = preset_plan(
+                value.context, preset=value.preset, main_brain=brain_dict,
+                agent_catalog=_current_agent_catalog(database),
+            )
         except ValueError as error:
             detail = str(error)
             if any(word in detail.casefold() for word in ("cycle", "exceeds", "custom", "recipe", "limits", "agent", "dependency", "dependencies")):
@@ -744,7 +765,7 @@ def create_app(database: Path = DATABASE, *, web_build: Path = WEB_BUILD, ollama
         )
         return await start_run(
             response, value.task, None, value.context,
-            hybrid=(value.preset != "local_only"),
+            hybrid=(plan.planned_cloud_calls > 0),
             workflow_version=PRESET_WORKFLOWS[value.preset],
             council_config=council_config,
         )
@@ -872,7 +893,14 @@ def create_app(database: Path = DATABASE, *, web_build: Path = WEB_BUILD, ollama
                 except (WorkloadBusy, OSError):
                     pass
             archived = session.get("archived_execution", False)
-            expired = not archived and session["status"] != "complete" and preset_expired(session)
+            pinned_catalog = (
+                store.agents.get(session["agent_catalog_revision"])["agents"]
+                if store.schema_version >= 8 and session.get("agent_catalog_revision") is not None else None
+            )
+            expired = (
+                not archived and session["status"] != "complete"
+                and preset_expired(session, agent_catalog=pinned_catalog)
+            )
             return SessionDetail.model_validate({
                 **session, "template": workflow_template(session["workflow_version"], session.get("council_config")),
                 "live": live and not recovery_required,

@@ -169,6 +169,7 @@ export type SessionDetail = Session & {
   converged_at_round: number | null
   execution: { execution_revision: number; state_revision: number; context: number | null; timeout: number | null }
   execution_elapsed_seconds: number | null
+  agent_catalog_revision?: number | null
   replacement: { stage: string; model: string } | null
   resumable: boolean
 }

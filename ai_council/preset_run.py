@@ -6,6 +6,7 @@ from hashlib import sha256
 import json
 from time import monotonic
 
+from .agents import append_role_instructions, catalog_overrides
 from .final_verification import VERIFICATION_SCHEMA, parse_verification, verification_targets
 from .findings import REVIEW_SCHEMA, parse_review
 from .model_management import _local_tag
@@ -19,7 +20,8 @@ from .workflow_plan import resolve_workflow_plan
 EXECUTABLE_PRESETS = ("local_only", "quick", "balanced", "deep", "technical", "custom")
 
 
-def preset_plan(context=8192, *, replacement=None, preset="local_only", main_brain=None, custom=None):
+def preset_plan(context=8192, *, replacement=None, preset="local_only", main_brain=None, custom=None,
+                agent_catalog=None):
     if preset == "custom":
         if custom is None or replacement is not None or main_brain is not None:
             raise ValueError("Supply a custom workflow recipe without built-in overrides.")
@@ -30,14 +32,14 @@ def preset_plan(context=8192, *, replacement=None, preset="local_only", main_bra
         label = preset.title()
         if type(context) is not int or context != 8192 or replacement is not None:
             raise ValueError(f"{label} requires its reviewed 8,192 token context and agent routing.")
-        return resolve_workflow_plan(preset, main_brain=main_brain)
+        return resolve_workflow_plan(preset, main_brain=main_brain, agent_catalog=agent_catalog)
     if preset != "local_only":
         raise ValueError("This workflow preset is preview only.")
     if main_brain is not None and (not isinstance(main_brain, dict) or main_brain.get("provider") != "ollama"):
         raise ValueError("Local Only requires an Ollama main brain.")
     if type(context) is not int or context not in (8192, 16384):
         raise ValueError("Select an 8,192 or 16,384 token context for Local Only.")
-    plan = resolve_workflow_plan("local_only")
+    plan = resolve_workflow_plan("local_only", agent_catalog=agent_catalog)
     if replacement is not None:
         plan = _replace_preset_agent(plan, replacement)
     # Keep the original recipe and fingerprints stable for saved default runs.
@@ -68,14 +70,18 @@ def _replace_preset_agent(plan, replacement):
     return replace(plan, stages=stages)
 
 
-def preset_steps(context=8192, *, replacement=None, preset="local_only", main_brain=None, custom=None):
-    return preset_plan(context, replacement=replacement, preset=preset, main_brain=main_brain, custom=custom).stages
+def preset_steps(context=8192, *, replacement=None, preset="local_only", main_brain=None, custom=None,
+                 agent_catalog=None):
+    return preset_plan(context, replacement=replacement, preset=preset, main_brain=main_brain, custom=custom,
+                       agent_catalog=agent_catalog).stages
 
 
-def preset_seconds_remaining(created_at, *, preset="local_only", main_brain=None, custom=None):
+def preset_seconds_remaining(created_at, *, preset="local_only", main_brain=None, custom=None,
+                             agent_catalog=None):
     started = datetime.fromisoformat(created_at).replace(tzinfo=timezone.utc)
     elapsed = max(0, (datetime.now(timezone.utc) - started).total_seconds())
-    return preset_plan(preset=preset, main_brain=main_brain, custom=custom).limits.session_timeout - elapsed
+    return preset_plan(preset=preset, main_brain=main_brain, custom=custom,
+                       agent_catalog=agent_catalog).limits.session_timeout - elapsed
 
 
 def preset_stage_key(stage):
@@ -141,15 +147,16 @@ def _drafts(steps, identifiers):
 
 
 def preset_report(steps, task, requirements, *, context=8192, replacement=None, preset="local_only",
-                  main_brain=None, custom=None):
-    plan = preset_plan(context, replacement=replacement, preset=preset, main_brain=main_brain, custom=custom)
-    return _run(plan, task, requirements or (), steps, None, replacement=replacement)
+                  main_brain=None, custom=None, agent_catalog=None):
+    plan = preset_plan(context, replacement=replacement, preset=preset, main_brain=main_brain, custom=custom,
+                       agent_catalog=agent_catalog)
+    return _run(plan, task, requirements or (), steps, None, replacement=replacement, agent_catalog=agent_catalog)
 
 
 def validate_preset_inheritance(task, inherited_steps, *, requirements=(), project_context=None, context=8192,
-                                replacement=None):
+                                replacement=None, agent_catalog=None):
     """Check all retained inputs before executing any of the invalidated stages."""
-    plan = preset_steps(context, replacement=replacement)
+    plan = preset_steps(context, replacement=replacement, agent_catalog=agent_catalog)
     stage_by_key = {preset_stage_key(stage): stage for stage in plan}
     if inherited_steps.keys() - stage_by_key.keys():
         raise ValueError("The rerun retains an unknown Local Only stage.")
@@ -157,36 +164,40 @@ def validate_preset_inheritance(task, inherited_steps, *, requirements=(), proje
     for key in inherited_steps:
         if not retained_ids.issuperset(stage_by_key[key].requires):
             raise ValueError("A retained checkpoint is missing a retained prerequisite.")
-    _run(preset_plan(context, replacement=replacement), task, requirements or (), (), None,
-         project_context=project_context, inherited_steps=inherited_steps, replacement=replacement)
+    _run(preset_plan(context, replacement=replacement, agent_catalog=agent_catalog), task, requirements or (), (), None,
+         project_context=project_context, inherited_steps=inherited_steps, replacement=replacement,
+         agent_catalog=agent_catalog)
 
 
 def run_local_preset(task, dispatch, *, checkpoint, requirements=(), completed_steps=(), project_context=None,
                      check_cancelled=None, remaining_seconds=None, inherited_steps=None, inherit_checkpoint=None,
-                     context=8192, replacement=None, preset="local_only", main_brain=None, custom=None):
+                     context=8192, replacement=None, preset="local_only", main_brain=None, custom=None,
+                     agent_catalog=None):
     """Run at most one generation per stage through the caller's scheduler and ledger."""
     started = monotonic()
     validate_task(task)
-    plan = preset_plan(context, replacement=replacement, preset=preset, main_brain=main_brain, custom=custom)
-    _run(plan, task, requirements or (), completed_steps, None, replacement=replacement)
+    plan = preset_plan(context, replacement=replacement, preset=preset, main_brain=main_brain, custom=custom,
+                       agent_catalog=agent_catalog)
+    _run(plan, task, requirements or (), completed_steps, None, replacement=replacement, agent_catalog=agent_catalog)
     if inherited_steps:
         if preset != "local_only":
             raise ValueError("Only Local Only supports retained checkpoints.")
         if inherit_checkpoint is None:
             raise ValueError("Retained checkpoints require an inheritance callback.")
         validate_preset_inheritance(task, inherited_steps, requirements=requirements, project_context=project_context,
-                                    context=context, replacement=replacement)
+                                    context=context, replacement=replacement, agent_catalog=agent_catalog)
     if remaining_seconds is not None:
         remaining_seconds -= monotonic() - started
     return _run(plan, task, requirements or (), completed_steps, dispatch, checkpoint=checkpoint,
                 project_context=project_context, check_cancelled=check_cancelled,
                 remaining_seconds=remaining_seconds, inherited_steps=inherited_steps,
-                inherit_checkpoint=inherit_checkpoint, replacement=replacement)
+                inherit_checkpoint=inherit_checkpoint, replacement=replacement, agent_catalog=agent_catalog)
 
 
 def _run(plan, task, requirements, completed_steps, dispatch, *, checkpoint=None, project_context=None,
          check_cancelled=None, remaining_seconds=None, inherited_steps=None, inherit_checkpoint=None,
-         replacement=None):
+         replacement=None, agent_catalog=None):
+    overrides = catalog_overrides(agent_catalog)
     replacement_target = replacement["stage"] if replacement is not None else None
     session_timeout = plan.limits.session_timeout if remaining_seconds is None else min(
         plan.limits.session_timeout, remaining_seconds,
@@ -314,6 +325,9 @@ def _run(plan, task, requirements, completed_steps, dispatch, *, checkpoint=None
             inputs.update(synthesized_prompt=synthesis, targets=targets)
             schema = VERIFICATION_SCHEMA
 
+        instructions = append_role_instructions(
+            instructions, overrides.get(stage.role) or overrides.get(stage.agent_slot),
+        )
         budget_skip = saved is not None and saved.get("skip_reason") == "local_budget"
         if key == replacement_target:
             if skip is not None or budget_skip:

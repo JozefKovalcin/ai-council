@@ -18,7 +18,6 @@ This document records verified gaps, deferred features, and environment-specific
 
 ## Workflow and Agent System
 
-- **Runtime agent catalog assignment:** the revisioned Agent Manager catalog is validated, persisted, and pinned to new sessions, while active stage routing still uses the built-in workflow role assignments and explicit Main Brain / council member overrides.
 - **Multi-provider preset execution verified offline:** `Balanced`, `Deep`, `Technical`, and `Custom` workflows are executable end-to-end with offline/simulated providers; live cloud acceptance across multiple providers remains open.
 
 ## Platform and Operations

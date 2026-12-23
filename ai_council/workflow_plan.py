@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 import re
 
+from .agents import catalog_overrides
 from .model_management import LOCAL_TAG
 from .providers import (
     ALL_PROVIDERS, CODEX_DEFAULT_MODEL, is_cloud_provider, supported_models_for_provider,
@@ -269,7 +270,31 @@ def _validate_dependencies(stages, extra_dependencies):
     )
 
 
-def resolve_workflow_plan(preset: str, *, custom: dict | None = None, main_brain: dict | None = None) -> WorkflowPlan:
+def _apply_agent_catalog(recipe, preset, agent_catalog):
+    overrides = catalog_overrides(agent_catalog)
+    if not overrides:
+        return recipe
+    agents = {}
+    for slot, entry in recipe["agents"].items():
+        override = overrides.get(entry["role"]) or overrides.get(slot)
+        if not override:
+            agents[slot] = entry
+            continue
+        updated = dict(entry)
+        if "provider" in override and "model" in override:
+            if preset != "local_only" or override["provider"] == "ollama":
+                updated["provider"] = override["provider"]
+                updated["model"] = override["model"]
+        if "timeout" in override:
+            updated["timeout"] = override["timeout"]
+        if "max_retries" in override:
+            updated["max_retries"] = override["max_retries"]
+        agents[slot] = updated
+    return {**recipe, "agents": agents}
+
+
+def resolve_workflow_plan(preset: str, *, custom: dict | None = None, main_brain: dict | None = None,
+                          agent_catalog: list[dict] | None = None) -> WorkflowPlan:
     """Compile serial stage instances without inspecting the host or invoking providers.
 
     Custom recipes name agent slots in the proposal, round, synthesis and verification
@@ -293,6 +318,8 @@ def resolve_workflow_plan(preset: str, *, custom: dict | None = None, main_brain
         if custom is not None:
             raise ValueError("Custom settings require the Custom preset.")
         recipe = _preset_recipe(preset)
+        if agent_catalog is not None:
+            recipe = _apply_agent_catalog(recipe, preset, agent_catalog)
         if main_brain is not None:
             recipe = _apply_main_brain(recipe, preset, main_brain)
         limits = None

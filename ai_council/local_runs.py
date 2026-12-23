@@ -9,6 +9,7 @@ from threading import Condition, Event, Lock, Thread
 from time import monotonic
 from uuid import uuid4
 
+from .agents import catalog_overrides
 from .capacity import assess_capacity, is_oom_error, select_smaller_fallback
 from .local_model_schedule import local_model_session
 from .model_management import hardware_inventory
@@ -35,6 +36,15 @@ _TERMINAL_STAGE = stage_order(False, LATEST_WORKFLOW)[-1]
 CLOUD_APPROVAL_SECONDS = 120
 DEFAULT_PROVIDER_TIMEOUT = 120
 _CLOUD_PROMPT_LIMIT = 64_000
+
+
+def _load_catalog(store, revision=None):
+    if getattr(store, "schema_version", 0) < 8:
+        return None
+    try:
+        return store.agents.get(revision)["agents"]
+    except ValueError:
+        return None
 
 
 class UnknownLocalModel(ValueError):
@@ -471,7 +481,13 @@ class LocalRuns:
             if preset == "local_only" and council_config is not None:
                 raise ValueError("Start Local Only with its fixed models, the task and a supported context.")
             main_brain = council_config.get("main_brain") if isinstance(council_config, dict) else None
-            plan = preset_plan(context if context is not None else 8192, preset=preset, main_brain=main_brain)
+            with open_history(self.database) as history:
+                current_catalog = _load_catalog(history) if history is not None else None
+            plan = preset_plan(
+                context if context is not None else 8192, preset=preset,
+                main_brain=main_brain, agent_catalog=current_catalog,
+            )
+            hybrid = plan.planned_cloud_calls > 0
             self._check_preset_models(plan)
             model = plan.stages[0].model
             context = plan.stages[0].context_budget
@@ -515,9 +531,12 @@ class LocalRuns:
                     context=context, timeout=DEFAULT_PROVIDER_TIMEOUT, prepared_id=prepared_id, revision=revision,
                     context_snapshot_id=context_snapshot_id, pin_local_budget=True, council_config=council_config,
                 ) as (session_id, save):
-                    self._execute(ready, session_id, save, store.get(session_id),
+                    saved_session = store.get(session_id)
+                    agent_catalog = _load_catalog(store, saved_session.get("agent_catalog_revision"))
+                    self._execute(ready, session_id, save, saved_session,
                                   project_context=store.context_for_session(session_id),
-                                  allow_smaller_fallback=allow_smaller_fallback)
+                                  allow_smaller_fallback=allow_smaller_fallback,
+                                  agent_catalog=agent_catalog)
             except ContextSelectionError:
                 raise
             except ValueError:
@@ -537,12 +556,14 @@ class LocalRuns:
                 if execution["execution_revision"] != execution_revision or execution["state_revision"] != state_revision:
                     raise ResumeConflict("Session state changed. Refresh and retry.")
                 preset = workflow_preset(saved["workflow_version"])
+                agent_catalog = _load_catalog(store, saved.get("agent_catalog_revision"))
                 if preset is not None:
                     started_at = saved.get("rerun_started_at") or saved["created_at"]
                     main_brain = (saved.get("council_config") or {}).get("main_brain")
                     custom_recipe = (saved.get("council_config") or {}).get("custom")
                     if preset_seconds_remaining(
                         started_at, preset=preset, main_brain=main_brain, custom=custom_recipe,
+                        agent_catalog=agent_catalog,
                     ) <= 0:
                         name = preset.replace("_", " ").title()
                         raise ResumeConflict(f"The {name} session time limit expired. Start a new session.")
@@ -550,6 +571,7 @@ class LocalRuns:
                     plan = preset_plan(
                         execution["context"], replacement=saved.get("replacement"),
                         preset=preset, main_brain=main_brain, custom=custom_recipe,
+                        agent_catalog=agent_catalog,
                     )
                     self._check_preset_models(plan, excluded_stages=reusable)
                 if saved["status"] in {"running", "pausing"}:
@@ -562,7 +584,8 @@ class LocalRuns:
                 )
                 with claim as (saved, save):
                     self._execute(ready, session_id, save, saved,
-                                  project_context=store.context_for_session(session_id))
+                                  project_context=store.context_for_session(session_id),
+                                  agent_catalog=agent_catalog)
             except UnknownLocalModel:
                 raise
             except ValueError as error:
@@ -590,10 +613,19 @@ class LocalRuns:
                 if replacement is None:
                     retained = history.validate_rerun_activation(session_id, draft_id, **revisions)
                     source = history.get(session_id)
-                    plan = preset_plan(context=source["execution"]["context"], replacement=source.get("replacement"))
+                    pinned_catalog = _load_catalog(history, source.get("agent_catalog_revision"))
+                    plan = preset_plan(
+                        context=source["execution"]["context"], replacement=source.get("replacement"),
+                        agent_catalog=pinned_catalog,
+                    )
                 else:
                     retained = history.validate_replacement_activation(session_id, **replacement, **revisions)
-                    plan = preset_plan(replacement={key: replacement[key] for key in ("stage", "model")})
+                    source = history.get(session_id)
+                    pinned_catalog = _load_catalog(history, source.get("agent_catalog_revision"))
+                    plan = preset_plan(
+                        replacement={key: replacement[key] for key in ("stage", "model")},
+                        agent_catalog=pinned_catalog,
+                    )
             self._check_preset_models(plan, excluded_stages=retained)
             with open_store(self.database) as store:
                 claim = (
@@ -602,7 +634,8 @@ class LocalRuns:
                 )
                 with claim as (saved, save):
                     self._execute(ready, session_id, save, saved,
-                                  project_context=store.context_for_session(session_id))
+                                  project_context=store.context_for_session(session_id),
+                                  agent_catalog=_load_catalog(store, saved.get("agent_catalog_revision")))
         except (UnknownLocalModel, ResumeConflict):
             raise
         except ValueError as error:
@@ -610,19 +643,29 @@ class LocalRuns:
                 raise
             raise ResumeConflict(str(error)) from None
 
-    def _execute(self, ready, session_id, save, saved, *, project_context, allow_smaller_fallback=False):
+    def _execute(self, ready, session_id, save, saved, *, project_context, allow_smaller_fallback=False,
+                 agent_catalog=None):
         hybrid = saved["mode"] == "hybrid"
         version = saved["workflow_version"]
         council_config = saved.get("council_config")
         preset = workflow_preset(version)
-        cloud_stages = cloud_stage_order(hybrid, version, council_config=council_config)
-        stage_providers = stage_provider_map(hybrid, version, council_config)
+        cloud_stages = cloud_stage_order(hybrid, version, council_config=council_config, agent_catalog=agent_catalog)
+        stage_providers = stage_provider_map(hybrid, version, council_config, agent_catalog=agent_catalog)
         execution = saved["execution"]
         timeout = execution["timeout"] if execution["timeout"] is not None else DEFAULT_PROVIDER_TIMEOUT
         codex_model = saved["codex_model"] or CODEX_DEFAULT_MODEL
         effort = (saved["cloud_usage"] or {}).get("codex_effort")
+        if effort is None and agent_catalog:
+            overrides = catalog_overrides(agent_catalog)
+            for role_id in ("synthesis-agent", "independent-analyst"):
+                role_effort = ((overrides.get(role_id) or {}).get("generation") or {}).get("reasoning_effort")
+                if role_effort:
+                    effort = role_effort
+                    break
         live = LiveRun(session_id, pause_at_boundary=save.pause_at_boundary,
-                       terminal_stage=stage_order(hybrid, version, council_config=council_config)[-1],
+                       terminal_stage=stage_order(
+                           hybrid, version, council_config=council_config, agent_catalog=agent_catalog,
+                       )[-1],
                        codex_model=codex_model, codex_effort=effort,
                        execution_revision=execution["execution_revision"], cloud_stages=cloud_stages,
                        stage_providers=stage_providers)
@@ -651,7 +694,10 @@ class LocalRuns:
             if self.stopping.is_set():
                 raise SessionCancelled()
             if preset is not None:
-                self._execute_preset(saved, live, save, save_at_boundary, project_context, preset=preset)
+                self._execute_preset(
+                    saved, live, save, save_at_boundary, project_context, preset=preset,
+                    agent_catalog=agent_catalog,
+                )
                 return
             cloud = None
             cloud_factory = None
@@ -751,6 +797,7 @@ class LocalRuns:
                             else local_runner
                         )) if version == CONFIGURABLE_COUNCIL_WORKFLOW else None
                     ),
+                    agent_catalog=agent_catalog,
                 )
         except SessionCancelled:
             live.seal(check_cancellation=False)
@@ -773,10 +820,11 @@ class LocalRuns:
         if missing:
             raise UnknownLocalModel(f"Install required Ollama models: {', '.join(sorted(missing))}.")
 
-    def _execute_preset(self, saved, live, save, checkpoint, project_context, *, preset):
+    def _execute_preset(self, saved, live, save, checkpoint, project_context, *, preset, agent_catalog=None):
         current = None
         client = None
         scheduled = None
+        overrides = catalog_overrides(agent_catalog)
 
         def check_cancelled():
             if self.stopping.is_set():
@@ -788,7 +836,7 @@ class LocalRuns:
             if self.stopping.is_set():
                 raise SessionCancelled()
 
-        def dispatch_cloud(stage, key, prompt, schema, deadline):
+        def dispatch_cloud(stage, key, prompt, schema, deadline, reasoning_effort=None):
             save.check_local_budget()
             live.await_cloud(prompt, dispatch_deadline=deadline)
             live.reserve_cloud(key, save.reserve_cloud)
@@ -796,6 +844,7 @@ class LocalRuns:
             cloud_client = self._build_cloud_client(
                 stage.provider, live.check_cloud_allowed, model=stage.model,
                 timeout=max(0, deadline - monotonic()),
+                reasoning_effort=reasoning_effort,
             )
             if isinstance(cloud_client, Codex) or hasattr(cloud_client, "request_deadline"):
                 cloud_client.request_deadline = deadline
@@ -811,9 +860,12 @@ class LocalRuns:
                 nonlocal client, current, scheduled
                 deadline = monotonic() + timeout
                 key = preset_stage_key(stage)
+                override = overrides.get(stage.role) or overrides.get(stage.agent_slot) or {}
+                generation = override.get("generation") if isinstance(override.get("generation"), dict) else {}
                 live.begin(key, provider=stage.provider, model=stage.model)
                 if is_cloud_provider(stage.provider):
-                    return dispatch_cloud(stage, key, prompt, schema, deadline)
+                    effort = generation.get("reasoning_effort") if stage.provider == "codex" else None
+                    return dispatch_cloud(stage, key, prompt, schema, deadline, reasoning_effort=effort)
                 settings = stage.model, stage.context_budget, stage.timeout
                 if settings != current:
                     residency.close()
@@ -824,7 +876,10 @@ class LocalRuns:
                 attempt = live.reserve_local(key, save.reserve_local)
                 if isinstance(client, Ollama):
                     client.request_deadline = deadline
-                response = scheduled.generate(prompt, format_schema=schema, on_text=partial(live.append, key))
+                gen_kwargs = {"format_schema": schema, "on_text": partial(live.append, key)}
+                if generation:
+                    gen_kwargs["options"] = generation
+                response = scheduled.generate(prompt, **gen_kwargs)
                 return response, attempt
 
             registry = saved["registry"]
@@ -838,9 +893,11 @@ class LocalRuns:
                     project_context=project_context, check_cancelled=check_cancelled,
                     remaining_seconds=preset_seconds_remaining(
                         started_at, preset=preset, main_brain=main_brain, custom=custom_recipe,
+                        agent_catalog=agent_catalog,
                     ),
                     inherited_steps=saved.get("inherited_steps"), inherit_checkpoint=inherit_checkpoint,
                     preset=preset, main_brain=main_brain, custom=custom_recipe,
+                    agent_catalog=agent_catalog,
                 )
             finally:
                 residency.close()

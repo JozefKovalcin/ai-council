@@ -198,3 +198,70 @@ class AgentCatalog:
                 raise ValueError("The agent catalog revision changed. Reload before saving.")
             self.connection.execute("INSERT INTO agent_catalog(revision, agents) VALUES (?, ?)", (current + 1, raw))
             return current + 1
+
+
+DEFAULT_AGENTS_BY_ID = {entry["id"]: entry for entry in default_agents()}
+
+STAGE_DEFAULT_ROLES = {
+    "ollama_proposal": "lead-architect",
+    "codex_proposal": "independent-analyst",
+    "cross_examination": "critical-reviewer",
+    "rebuttal": "lead-architect",
+    "revision": "prompt-engineer",
+    "synthesis": "synthesis-agent",
+    "final_verification": "final-judge",
+}
+
+
+def role_for_stage(stage: str) -> str | None:
+    if stage.startswith("cloud_proposal:"):
+        return "independent-analyst"
+    if stage.startswith("cloud_review:"):
+        return "critical-reviewer"
+    return STAGE_DEFAULT_ROLES.get(stage)
+
+
+def catalog_overrides(agents: list[dict] | None) -> dict[str, dict]:
+    """Extract only fields that differ from the built-in default agent catalog."""
+    if not agents:
+        return {}
+    overrides: dict[str, dict] = {}
+    for entry in agents:
+        if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
+            continue
+        agent_id = entry["id"]
+        default = DEFAULT_AGENTS_BY_ID.get(agent_id)
+        diff: dict = {}
+        if default is None or entry.get("instructions") != default["instructions"]:
+            if isinstance(entry.get("instructions"), str) and entry["instructions"].strip():
+                diff["instructions"] = entry["instructions"]
+                diff["display_name"] = entry.get("display_name") or agent_id
+        if default is None or entry.get("provider") != default["provider"] or entry.get("model") != default["model"]:
+            if isinstance(entry.get("provider"), str) and isinstance(entry.get("model"), str):
+                diff["provider"] = entry["provider"]
+                diff["model"] = entry["model"]
+        if default is None or entry.get("timeout") != default["timeout"]:
+            if type(entry.get("timeout")) is int:
+                diff["timeout"] = entry["timeout"]
+        if default is None or entry.get("context_budget") != default["context_budget"]:
+            if type(entry.get("context_budget")) is int:
+                diff["context_budget"] = entry["context_budget"]
+        retry = entry.get("retry_policy")
+        default_retry = default["retry_policy"]["max_retries"] if default is not None else None
+        if isinstance(retry, dict) and type(retry.get("max_retries")) is int and (
+            default is None or retry["max_retries"] != default_retry
+        ):
+            diff["max_retries"] = retry["max_retries"]
+        generation = entry.get("generation")
+        if isinstance(generation, dict) and generation:
+            diff["generation"] = dict(generation)
+        if diff:
+            overrides[agent_id] = diff
+    return overrides
+
+
+def append_role_instructions(base: str, override: dict | None) -> str:
+    if not override or "instructions" not in override:
+        return base
+    name = override.get("display_name") or "Agent"
+    return f"{base}\n\nPinned role instructions ({name}): {override['instructions']}"

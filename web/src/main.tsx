@@ -493,7 +493,7 @@ function SessionView({ item, onChanged }: { item: SessionDetail; onChanged: () =
   return (
     <>
       <header className="detail-heading">
-        <div className="detail-meta"><span>{item.preset ? `${executablePresetNames[item.preset]} preset` : item.mode === 'hybrid' ? 'Hybrid run' : 'Local run'}</span><Status value={detailStatus(item)} /><span>{sessionDate(item.created_at)}</span></div>
+        <div className="detail-meta"><span>{item.preset ? `${executablePresetNames[item.preset]} preset` : item.mode === 'hybrid' ? 'Hybrid run' : 'Local run'}</span><Status value={detailStatus(item)} /><span>{sessionDate(item.created_at)}</span>{item.agent_catalog_revision ? <span>Agent catalog r{item.agent_catalog_revision}</span> : null}</div>
         <h2>{title}</h2>
         <p className="model-line">{item.preset ? [...new Set(item.steps.flatMap((step) => step.model ? [step.model] : []))].join(' + ')
           : item.council_config ? [

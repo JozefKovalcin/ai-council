@@ -81,7 +81,7 @@ export function AgentManager() {
     <section aria-labelledby="agents-title">
       <header className="detail-heading">
         <h2 id="agents-title">Agent Manager</h2>
-        <p>New sessions pin the current catalog. The current workflow still runs its built-in stage assignments.</p>
+        <p>New sessions pin the current catalog revision. Customized role instructions, models, timeouts, and generation settings apply directly to matching runtime stages while preserving existing sessions.</p>
       </header>
       {reply && 'error' in reply && <p role="alert">{reply.error}</p>}
       {!reply && <p role="status">Loading agent catalog…</p>}
