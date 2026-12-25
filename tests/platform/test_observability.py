@@ -310,10 +310,18 @@ class PlatformASGIWrapperTests(unittest.TestCase):
                 )
                 self.assertEqual(status, 200)
                 data = json.loads(raw)
-                if data["status"] in ("complete", "failed", "cancelled", "interrupted"):
+                if data["status"] in ("complete", "failed", "cancelled", "interrupted") and not data.get("live", False):
                     return data
                 time.sleep(0.05)
             self.fail(f"Timed out waiting for session {sid}: last={data}")
+
+        def post_when_idle(app, path, payload, timeout=2.0):
+            deadline = time.time() + timeout
+            while True:
+                st, headers, raw = self._post_json_asgi(app, path, payload)
+                if st != 409 or time.time() >= deadline:
+                    return st, headers, raw
+                time.sleep(0.02)
 
         try:
             with tempfile.TemporaryDirectory() as tmp:
@@ -339,7 +347,7 @@ class PlatformASGIWrapperTests(unittest.TestCase):
                 self.assertEqual(len(s1["steps"]), 6)
                 self.assertEqual(s1["final_verification"]["status"], "covered")
 
-                st, _, raw = self._post_json_asgi(
+                st, _, raw = post_when_idle(
                     app,
                     "/api/sessions/preset",
                     {
@@ -357,7 +365,7 @@ class PlatformASGIWrapperTests(unittest.TestCase):
                 self.assertEqual(preset["converged_at_round"], 2)
                 self.assertEqual(preset["final_verification"]["status"], "covered")
 
-                st, _, raw = self._post_json_asgi(
+                st, _, raw = post_when_idle(
                     app,
                     "/api/sessions",
                     {
