@@ -190,8 +190,9 @@ export function WorkflowEditor({ onStarted }: { onStarted: (id: string) => void 
   return (
     <section aria-labelledby="workflow-editor-title">
       <header className="detail-heading">
+        <p className="eyebrow">Custom DAG Editor</p>
         <h2 id="workflow-editor-title">Workflow Editor</h2>
-        <p className="message">Design, validate, and run a custom multi-agent council workflow with explicit budgets and dependencies.</p>
+        <p className="model-line">Design, validate, and run a custom multi-agent council workflow with explicit budgets and dependencies.</p>
       </header>
       <div className="sheet run-form">
         <div className="session-actions">
@@ -206,9 +207,9 @@ export function WorkflowEditor({ onStarted }: { onStarted: (id: string) => void 
           </button>
         </div>
 
-        <fieldset disabled={busy} className="grid gap-3">
+        <fieldset disabled={busy} className="sub-fieldset">
           <legend>Execution limits</legend>
-          <div className="form-fields">
+          <div className="form-fields-3">
             <label htmlFor="custom-local-calls">Local calls limit
               <input id="custom-local-calls" type="number" min={0} max={32} value={recipe.limits.local_calls}
                 onChange={(event) => updateLimit('local_calls', Number(event.currentTarget.value))} />
@@ -224,10 +225,10 @@ export function WorkflowEditor({ onStarted }: { onStarted: (id: string) => void 
           </div>
         </fieldset>
 
-        <fieldset disabled={busy} className="grid gap-3">
+        <fieldset disabled={busy}>
           <legend>Agent slots</legend>
-          <div className="overflow-x-auto">
-            <table className="w-full text-left">
+          <div className="table-scroll">
+            <table className="data-table">
               <thead>
                 <tr>
                   <th scope="col">Slot</th>
@@ -277,15 +278,17 @@ export function WorkflowEditor({ onStarted }: { onStarted: (id: string) => void 
           </div>
         </fieldset>
 
-        <details>
+        <details className="sheet preset-preview">
           <summary>Recipe JSON (advanced dependencies)</summary>
-          <label htmlFor="custom-recipe-json">Workflow recipe JSON</label>
-          <textarea id="custom-recipe-json" rows={14} spellCheck={false} value={jsonText}
-            onChange={(event) => {
-              setJsonText(event.currentTarget.value)
-              setPlan(null)
-              setError('')
-            }} />
+          <div className="disclosure-body">
+            <label htmlFor="custom-recipe-json">Workflow recipe JSON</label>
+            <textarea className="mono-input" id="custom-recipe-json" rows={14} spellCheck={false} value={jsonText}
+              onChange={(event) => {
+                setJsonText(event.currentTarget.value)
+                setPlan(null)
+                setError('')
+              }} />
+          </div>
         </details>
 
         <div className="session-actions">
@@ -294,19 +297,19 @@ export function WorkflowEditor({ onStarted }: { onStarted: (id: string) => void 
           </button>
         </div>
 
-        {error && <p className="coverage-note stale" role="alert">{error}</p>}
+        {error && <p className="coverage-note stale" data-severity="err" role="alert">{error}</p>}
 
         {plan && (
           <div className="preset-result" role="status">
-            <p className="form-note">
+            <p className="run-progress">
               Plan valid: up to {plan.planned_local_calls} local calls and {plan.planned_cloud_calls} cloud calls.
               {' '}Session timeout limit {plan.limits.session_timeout.toLocaleString()} s.
             </p>
             <ol className="preset-stages" aria-label="Compiled custom stages">
               {plan.stages.map((stage) => (
                 <li key={stage.id}>
-                  <strong>{stage.id}</strong>
-                  <span className="form-note">
+                  <strong className="mono-meta">{stage.id}</strong>
+                  <span className="form-note mono-meta">
                     {providerLabels[stage.provider] ?? stage.provider} · {stage.model} · {stage.context_budget.toLocaleString()} tokens
                   </span>
                 </li>

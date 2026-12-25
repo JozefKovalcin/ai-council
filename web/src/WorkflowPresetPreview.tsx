@@ -106,69 +106,71 @@ export function WorkflowPresetPreview({ taskLimit, submitting, cloudProviders = 
   const loading = preview.status === 'loading'
 
   return (
-    <details className="sheet run-form preset-preview">
+    <details className="sheet preset-preview">
       <summary>Explore workflow presets</summary>
-      <p className="message">Review the model assignments and limits before starting a preset.</p>
-      <div className="preset-controls">
-        <label>Workflow preset
-          <select value={preset} disabled={loading || submitting} onChange={(event) => {
-            setPreset(event.currentTarget.value)
-            if (event.currentTarget.value === 'local_only') {
-              setBrainProvider('')
-              setBrainModel('')
-            }
-            setPreview({ status: 'idle' })
-          }}>
-            {presets.map(([value, name]) => <option key={value} value={value}>{name}</option>)}
-          </select>
-        </label>
-        {preset !== 'local_only' && cloudProviders.length > 0 && (
-          <label>Preset main brain
-            <select value={brainProvider} disabled={loading || submitting} onChange={(event) => {
-              setBrainProvider(event.currentTarget.value as '' | CloudProviderId)
-              setBrainModel('')
+      <div className="run-form">
+        <p className="message">Review the model assignments and limits before starting a preset.</p>
+        <div className="preset-controls">
+          <label>Workflow preset
+            <select value={preset} disabled={loading || submitting} onChange={(event) => {
+              setPreset(event.currentTarget.value)
+              if (event.currentTarget.value === 'local_only') {
+                setBrainProvider('')
+                setBrainModel('')
+              }
               setPreview({ status: 'idle' })
             }}>
-              <option value="">Default (Codex)</option>
-              {cloudProviders.map((provider) => (
-                <option key={provider.id} value={provider.id}>{provider.display_name}</option>
-              ))}
+              {presets.map(([value, name]) => <option key={value} value={value}>{name}</option>)}
             </select>
           </label>
-        )}
-        {preset !== 'local_only' && selectedProvider && (
-          <label>Preset main brain model
-            <select value={resolvedBrainModel} disabled={loading || submitting} onChange={(event) => {
-              setBrainModel(event.currentTarget.value)
+          {preset !== 'local_only' && cloudProviders.length > 0 && (
+            <label>Preset main brain
+              <select value={brainProvider} disabled={loading || submitting} onChange={(event) => {
+                setBrainProvider(event.currentTarget.value as '' | CloudProviderId)
+                setBrainModel('')
+                setPreview({ status: 'idle' })
+              }}>
+                <option value="">Default (Codex)</option>
+                {cloudProviders.map((provider) => (
+                  <option key={provider.id} value={provider.id}>{provider.display_name}</option>
+                ))}
+              </select>
+            </label>
+          )}
+          {preset !== 'local_only' && selectedProvider && (
+            <label>Preset main brain model
+              <select value={resolvedBrainModel} disabled={loading || submitting} onChange={(event) => {
+                setBrainModel(event.currentTarget.value)
+                setPreview({ status: 'idle' })
+              }}>
+                {selectedProvider.models.map((item) => <option key={item} value={item}>{item}</option>)}
+              </select>
+            </label>
+          )}
+          {preset === 'local_only' && <label>Local Only context
+            <select value={context} disabled={loading || submitting} onChange={(event) => {
+              setContext(event.currentTarget.value === '16384' ? 16384 : 8192)
               setPreview({ status: 'idle' })
             }}>
-              {selectedProvider.models.map((item) => <option key={item} value={item}>{item}</option>)}
+              <option value={8192}>8,192 tokens</option>
+              <option value={16384}>16,384 tokens</option>
             </select>
-          </label>
-        )}
-        {preset === 'local_only' && <label>Local Only context
-          <select value={context} disabled={loading || submitting} onChange={(event) => {
-            setContext(event.currentTarget.value === '16384' ? 16384 : 8192)
-            setPreview({ status: 'idle' })
-          }}>
-            <option value={8192}>8,192 tokens</option>
-            <option value={16384}>16,384 tokens</option>
-          </select>
-        </label>}
-        <button type="button" className="button quiet" disabled={loading || submitting} onClick={() => void loadPreview()}>
-          Preview preset
-        </button>
+          </label>}
+          <button type="button" className="button quiet" disabled={loading || submitting} onClick={() => void loadPreview()}>
+            Preview preset
+          </button>
+        </div>
+        {loading && <p className="message" role="status">Loading workflow preview…</p>}
+        {preview.status === 'error' && <p className="message" role="alert">{preview.message}</p>}
+        {preview.status === 'ready' && <>
+          <PlanDetails plan={preview.plan} />
+          {preview.executable && preset in executablePresetNames
+            ? <StartPreset taskLimit={taskLimit} submitting={submitting} onStart={onStart}
+                preset={preset as ExecutablePreset} context={preset === 'local_only' ? context : 8192}
+                mainBrain={selectedMainBrain} />
+            : <p className="message">This preset is available for preview.</p>}
+        </>}
       </div>
-      {loading && <p className="message" role="status">Loading workflow preview…</p>}
-      {preview.status === 'error' && <p className="message" role="alert">{preview.message}</p>}
-      {preview.status === 'ready' && <>
-        <PlanDetails plan={preview.plan} />
-        {preview.executable && preset in executablePresetNames
-          ? <StartPreset taskLimit={taskLimit} submitting={submitting} onStart={onStart}
-              preset={preset as ExecutablePreset} context={preset === 'local_only' ? context : 8192}
-              mainBrain={selectedMainBrain} />
-          : <p className="message">This preset is available for preview.</p>}
-      </>}
     </details>
   )
 }

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { CloudReview } from './CloudReview'
 import { providerLabels, type ProviderId } from './history'
+import { ClockIcon } from './components/icons'
 
 type Preview = {
   stage: string | null
@@ -65,28 +66,36 @@ export function LiveProgress({ id, executionRevision, stageLabel, pausing: saved
         <div className="session-actions">
           <button type="button" className="button quiet" onClick={() => void requestAction('pause')}
             disabled={actionsDisabled || pausing}>Pause session</button>
-          <button type="button" className="button" onClick={() => void requestAction('cancel')}
+          <button type="button" className="button danger" onClick={() => void requestAction('cancel')}
             disabled={actionsDisabled}>Cancel session</button>
         </div>
       </header>
       <div className="live-body">
-        <p className="live-status" role="status">
-          {cancelling ? 'Cancellation requested.' : (pausing ? 'Pausing at the next saved stage.' : (stage ? stageLabel(stage) : 'Session in progress.'))}
-        </p>
+        <div className="live-status-row">
+          <p className="live-status" role="status">
+            <span className="live-dot" aria-hidden="true" />
+            {cancelling ? 'Cancellation requested.' : (pausing ? 'Pausing at the next saved stage.' : (stage ? stageLabel(stage) : 'Session in progress.'))}
+          </p>
+          {preview && (
+            <span className="live-meta mono-meta">
+              <ClockIcon />
+              <span>Elapsed {preview.elapsed_seconds} s</span>
+            </span>
+          )}
+        </div>
         {preview?.provider && preview.model && !cancelling && (
-          <p className="form-note">{providerLabels[preview.provider] ?? preview.provider} · {preview.model}</p>
+          <p className="form-note mono-meta">{providerLabels[preview.provider] ?? preview.provider} · {preview.model}</p>
         )}
-        {preview && <p className="form-note">Elapsed {preview.elapsed_seconds} s</p>}
         {preview?.cloud_review && stage && !cancelling && !pausing && (
           <CloudReview key={stage} session={id} stage={stage} elapsed={preview.elapsed_seconds} />
         )}
         {preview?.text && !cancelling && (
           <div className="live-preview">
-            <p className="form-note">Provisional output</p>
+            <p className="eyebrow">Provisional output</p>
             <pre className="plain-text">{preview.text}</pre>
           </div>
         )}
-        {error && <p className="coverage-note" role="alert">{error}</p>}
+        {error && <p className="coverage-note" data-severity="err" role="alert">{error}</p>}
       </div>
     </section>
   )

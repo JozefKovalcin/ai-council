@@ -80,12 +80,13 @@ export function AgentManager() {
   return (
     <section aria-labelledby="agents-title">
       <header className="detail-heading">
+        <p className="eyebrow">Role Configuration</p>
         <h2 id="agents-title">Agent Manager</h2>
-        <p>New sessions pin the current catalog revision. Customized role instructions, models, timeouts, and generation settings apply directly to matching runtime stages while preserving existing sessions.</p>
+        <p className="model-line">New sessions pin the current catalog revision. Customized role instructions, models, timeouts, and generation settings apply directly to matching runtime stages while preserving existing sessions.</p>
       </header>
-      {reply && 'error' in reply && <p role="alert">{reply.error}</p>}
-      {!reply && <p role="status">Loading agent catalog…</p>}
-      {message && <p role="status">{message}</p>}
+      {reply && 'error' in reply && <p className="coverage-note stale" data-severity="err" role="alert">{reply.error}</p>}
+      {!reply && <p className="message" role="status">Loading agent catalog…</p>}
+      {message && <p className="run-progress" role="status">{message}</p>}
       {catalog && (
         <section className="sheet">
           <div className="section-heading">
@@ -101,7 +102,7 @@ export function AgentManager() {
           </div>
           {editor && (
             <form className="run-form" onSubmit={(event) => { event.preventDefault(); void save(catalog, editor) }}>
-              <fieldset disabled={saving}>
+              <fieldset disabled={saving} className="sub-fieldset">
                 <legend>{editor.mode === 'import' ? 'Replace the catalog with an exported JSON file' : 'Profile configuration'}</legend>
                 {editor.mode === 'import' && <label>Open a JSON file
                   <input type="file" accept=".json,application/json" onChange={async (event) => {
@@ -115,10 +116,10 @@ export function AgentManager() {
                   }} />
                 </label>}
                 <label>Configuration JSON
-                  <textarea rows={13} spellCheck={false} required value={editor.text}
+                  <textarea className="mono-input" rows={13} spellCheck={false} required value={editor.text}
                     onChange={(event) => setEditor({ ...editor, text: event.currentTarget.value })} />
                 </label>
-                {error && <p role="alert">{error}</p>}
+                {error && <p className="coverage-note stale" data-severity="err" role="alert">{error}</p>}
                 <div className="session-actions">
                   <button type="submit" className="button">{editor.mode === 'import' ? 'Import and replace catalog' : 'Save profile'}</button>
                   <button type="button" className="button quiet" onClick={() => setEditor(undefined)}>Cancel</button>
@@ -127,10 +128,13 @@ export function AgentManager() {
               </fieldset>
             </form>
           )}
-          <ul className="checkpoints">
+          <ul className="agent-list">
             {catalog.agents.map((agent) => (
-              <li className="section-heading" key={agent.id}>
-                <div><strong>{agent.display_name}</strong><p className="model-line">{agent.provider} · {agent.model}</p></div>
+              <li className="agent-row" key={agent.id}>
+                <div>
+                  <strong>{agent.display_name}</strong>
+                  <p className="model-line mono-meta">{agent.provider} · {agent.model}</p>
+                </div>
                 <div className="session-actions">
                   <button type="button" className="button quiet" disabled={saving} onClick={() => openEditor({
                     mode: 'edit', originalId: agent.id, text: JSON.stringify(agent, null, 2),

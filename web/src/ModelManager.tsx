@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
+import { HashBadge } from './components/HashBadge'
 
 const endpoint = '/api/model-manager'
 
@@ -104,9 +105,14 @@ const size = (value: number | null) => value === null ? 'Unknown' : `${decimal.f
 
 async function request<T>(path = '', options?: RequestInit): Promise<T> {
   const response = await fetch(endpoint + path, options)
-  const data = await response.json() as { detail?: unknown }
+  const contentType = response.headers.get('content-type') ?? ''
+  const isJson = contentType.includes('application/json')
+  const data = isJson ? await response.json().catch(() => null) as { detail?: unknown } | null : null
   if (!response.ok) {
-    throw new Error(typeof data.detail === 'string' ? data.detail : 'The model request failed.')
+    throw new Error(typeof data?.detail === 'string' ? data.detail : 'The model request failed.')
+  }
+  if (!data) {
+    throw new Error('The model request returned an invalid response.')
   }
   return data as T
 }
@@ -187,10 +193,10 @@ function ModelProfile({ model, disabled }: { model: InstalledModel; disabled: bo
   }
 
   return (
-    <div className="p-4">
+    <div className="sheet-body">
       {detail ? (
         <form className="run-form" onSubmit={(event) => void save(event)}>
-          <fieldset disabled={disabled || busy !== ''} className="grid gap-3">
+          <fieldset disabled={disabled || busy !== ''}>
             <legend>Smoke-test settings</legend>
             <p className="form-note">
               Weight footprint estimate {size(model.disk_bytes)} from installed files. Memory use depends on context and runtime.
@@ -201,15 +207,15 @@ function ModelProfile({ model, disabled }: { model: InstalledModel; disabled: bo
               Model context limit {detail.capabilities.context_limit?.toLocaleString() ?? 'unknown'}.
             </p>
             {capacity && (
-              <div className="form-note" aria-label="Memory capacity assessment">
+              <div className="capacity-banner" aria-label="Memory capacity assessment">
                 <strong>Capacity ({capacity.context.toLocaleString()} tokens): {capacityLabels[capacity.status] ?? capacity.status}</strong>
-                {' · '}{basisLabels[capacity.measurement_basis] ?? capacity.measurement_basis}
-                {capacity.required_vram_bytes !== null && ` · VRAM ~${size(capacity.required_vram_bytes)}`}
-                {capacity.required_ram_bytes !== null && ` · RAM ~${size(capacity.required_ram_bytes)}`}
-                {capacity.warnings.map((warning, idx) => <span key={idx} className="block">{warning}</span>)}
-                <span className="block">{capacity.uncertainty_note}</span>
+                <span>{basisLabels[capacity.measurement_basis] ?? capacity.measurement_basis}
+                  {capacity.required_vram_bytes !== null && ` · VRAM ~${size(capacity.required_vram_bytes)}`}
+                  {capacity.required_ram_bytes !== null && ` · RAM ~${size(capacity.required_ram_bytes)}`}</span>
+                {capacity.warnings.map((warning, idx) => <span key={idx}>{warning}</span>)}
+                <span>{capacity.uncertainty_note}</span>
                 {capacity.fallback_candidates.length > 0 && (
-                  <span className="block">Smaller fallback candidates: {capacity.fallback_candidates.join(', ')}</span>
+                  <span>Smaller fallback candidates: {capacity.fallback_candidates.join(', ')}</span>
                 )}
               </div>
             )}
@@ -326,46 +332,64 @@ export function ModelManager() {
 
   return (
     <div>
-      <section className="sheet" aria-labelledby="model-manager-title">
+      <header className="detail-heading">
+        <p className="eyebrow">Inference Inventory</p>
+        <h2 id="model-manager-title">Model Manager</h2>
+        <p className="model-line">Local Ollama inventory, provider CLI availability, memory capacity estimates, and smoke-test controls.</p>
+      </header>
+      <section className="sheet" aria-labelledby="model-inventory-title">
         <header className="section-heading">
-          <h2 id="model-manager-title">Model Manager</h2>
+          <h3 id="model-inventory-title">Installed models &amp; providers</h3>
           <button type="button" className="button quiet" disabled={controlsDisabled} onClick={() => {
             setError('')
             setReload((count) => count + 1)
           }}>Refresh inventory</button>
         </header>
-        {!inventory && !error && <p className="p-4" role="status">Discovering models and providers…</p>}
-        {error && <p className="p-4" role="alert">{error}</p>}
-        {notice && <p className="p-4" role="status">{notice}</p>}
-        {busy && <p className="p-4" role="status">{busy}</p>}
+        {!inventory && !error && <p className="sheet-body message" role="status">Discovering models and providers…</p>}
+        {error && <p className="coverage-note" data-severity="err" role="alert">{error}</p>}
+        {notice && <p className="run-progress" role="status">{notice}</p>}
+        {busy && <p className="sheet-body message" role="status">{busy}</p>}
         {inventory && (
-          <div className="grid gap-4 p-4">
-            <ul aria-label="Provider status">
-              {inventory.providers.map((provider) => <li key={provider.id}>
-                <strong>{labels[provider.id] ?? provider.display_name ?? provider.id}</strong>
-                {' · '}{labels[provider.status] ?? 'Check connection'}
-                {provider.version ? ` · ${provider.version}` : ''}
-                {provider.models && provider.models.length > 0 && (
-                  <small className="block form-note">Models: {provider.models.join(', ')}</small>
-                )}
-              </li>)}
+          <div className="sheet-body">
+            <ul className="provider-grid" aria-label="Provider status">
+              {inventory.providers.map((provider) => (
+                <li key={provider.id} className="provider-card">
+                  <div className="provider-card-top">
+                    <strong>{labels[provider.id] ?? provider.display_name ?? provider.id}</strong>
+                    <span className="status" data-status={provider.status === 'available' ? 'available' : 'partial'}>
+                      {labels[provider.status] ?? 'Check connection'}
+                    </span>
+                  </div>
+                  {provider.version && <span className="form-note mono-meta">{provider.version}</span>}
+                  {provider.models && provider.models.length > 0 && (
+                    <small className="form-note mono-meta">Models: {provider.models.join(', ')}</small>
+                  )}
+                </li>
+              ))}
             </ul>
-            <div className="overflow-x-auto">
+            <div className="table-scroll">
               {inventory.models.length ? (
-                <table className="w-full text-left">
+                <table className="data-table">
                   <thead><tr>
                     <th scope="col">Installed model</th><th scope="col">Quantization</th>
                     <th scope="col">On disk</th><th scope="col">Ollama resident VRAM</th>
                     <th scope="col">Capacity (8K)</th>
                   </tr></thead>
                   <tbody>{inventory.models.map((row) => <tr key={row.name}>
-                    <th scope="row">{row.name}{row.parameters && <small className="block">{row.parameters}</small>}</th>
-                    <td>{row.quantization ?? 'Unknown'}</td>
-                    <td>{size(row.disk_bytes)}</td><td>{size(row.resident_vram_bytes)}</td>
-                    <td>{row.capacity_8k ? (capacityLabels[row.capacity_8k.status] ?? row.capacity_8k.status) : 'Unknown'}</td>
+                    <th scope="row">{row.name}{row.parameters && <small className="block form-note">{row.parameters}</small>}</th>
+                    <td className="mono-meta">{row.quantization ?? 'Unknown'}</td>
+                    <td className="mono-meta">{size(row.disk_bytes)}</td>
+                    <td className="mono-meta">{size(row.resident_vram_bytes)}</td>
+                    <td>
+                      {row.capacity_8k ? (
+                        <span className="status" data-status={row.capacity_8k.status}>
+                          {capacityLabels[row.capacity_8k.status] ?? row.capacity_8k.status}
+                        </span>
+                      ) : 'Unknown'}
+                    </td>
                   </tr>)}</tbody>
                 </table>
-              ) : <p>No installed local models were discovered.</p>}
+              ) : <p className="message">No installed local models were discovered.</p>}
             </div>
             {candidate && <div className="export-actions">
               <label>Reviewed local download{' '}
@@ -377,21 +401,26 @@ export function ModelManager() {
               </label>
               <button type="button" className="button quiet" disabled={controlsDisabled}
                 onClick={() => void prepare('pull', candidate.name)}>Review download</button>
-              <span className="form-note">Model storage free {size(inventory.disk_free_bytes)}</span>
+              <span className="form-note mono-meta">Model storage free {size(inventory.disk_free_bytes)}</span>
             </div>}
           </div>
         )}
       </section>
-      {confirmation && <section className="sheet" aria-labelledby="model-confirmation-title">
+      {confirmation && <section className="sheet confirm-sheet" aria-labelledby="model-confirmation-title">
         <header className="section-heading">
-          <h2 id="model-confirmation-title">{changeLabels[confirmation.action].title}</h2>
+          <h3 id="model-confirmation-title">{changeLabels[confirmation.action].title}</h3>
+          <span className="status" data-status="partial">Expires in {confirmation.expires_in_seconds}s</span>
         </header>
-        <div className="grid gap-3 p-4">
-          <p>Model <strong>{confirmation.model}</strong></p>
+        <div className="sheet-body">
+          <p>Model <strong className="mono-meta">{confirmation.model}</strong></p>
           {confirmation.download_bytes_estimate !== null && <p>Estimated download {size(confirmation.download_bytes_estimate)}.</p>}
-          {confirmation.digest && <p className="break-all">Installed digest {confirmation.digest}</p>}
+          {confirmation.digest && (
+            <p className="break-all">
+              Installed digest {confirmation.digest} <HashBadge value={confirmation.digest} length={8} />
+            </p>
+          )}
           {confirmation.action === 'unload' && (
-            <p>The model stays installed on disk. A later request to Ollama can load it into memory again.</p>
+            <p className="message">The model stays installed on disk. A later request to Ollama can load it into memory again.</p>
           )}
           <p className="form-note">Confirmation is valid for {confirmation.expires_in_seconds} seconds.</p>
           <div className="export-actions">
@@ -406,7 +435,7 @@ export function ModelManager() {
       </section>}
       {inventory && model && <section className="sheet" aria-labelledby="model-settings-title">
         <header className="section-heading">
-          <h2 id="model-settings-title">Model settings</h2>
+          <h3 id="model-settings-title">Model settings</h3>
           <div className="export-actions">
             <label>Installed model{' '}
               <select value={model.name} onChange={(event) => setSelected(event.target.value)} disabled={controlsDisabled}>
@@ -417,25 +446,28 @@ export function ModelManager() {
               <button type="button" className="button quiet" disabled={controlsDisabled || model.digest === null}
                 onClick={() => void prepare('unload', model.name)}>Review unload</button>
             )}
-            <button type="button" className="button quiet" disabled={controlsDisabled || model.digest === null}
+            <button type="button" className="button danger" disabled={controlsDisabled || model.digest === null}
               onClick={() => void prepare('remove', model.name)}>Review removal</button>
           </div>
         </header>
         <ModelProfile key={model.name} model={model} disabled={controlsDisabled} />
       </section>}
       {inventory && <section className="sheet" aria-labelledby="hardware-title">
-        <header className="section-heading"><h2 id="hardware-title">Hardware diagnostics</h2></header>
-        <div className="grid gap-2 p-4">
-          <p>{inventory.hardware.system ?? 'Unknown system'} {inventory.hardware.architecture}</p>
-          <p>CPU {inventory.hardware.cpu ?? 'unknown'} · Logical processors {inventory.hardware.logical_processors ?? 'unknown'}</p>
-          <p>System RAM {size(inventory.hardware.ram_bytes)}
-            {' · '}Available {size(inventory.hardware.available_ram_bytes ?? null)}</p>
-          {inventory.hardware.display_adapters.length ? <ul aria-label="Display adapters">
+        <header className="section-heading"><h3 id="hardware-title">Hardware diagnostics</h3></header>
+        <div className="sheet-body">
+          <dl className="usage">
+            <div><dt>System</dt><dd>{inventory.hardware.system ?? 'Unknown system'} {inventory.hardware.architecture}</dd></div>
+            <div><dt>CPU</dt><dd>{inventory.hardware.cpu ?? 'unknown'}</dd></div>
+            <div><dt>Logical processors</dt><dd>{inventory.hardware.logical_processors ?? 'unknown'}</dd></div>
+            <div><dt>System RAM</dt><dd>{size(inventory.hardware.ram_bytes)}</dd></div>
+            <div><dt>Available RAM</dt><dd>{size(inventory.hardware.available_ram_bytes ?? null)}</dd></div>
+          </dl>
+          {inventory.hardware.display_adapters.length ? <ul className="assessment-list" aria-label="Display adapters">
             {inventory.hardware.display_adapters.map((adapter, index) => <li key={`${adapter.name}-${index}`}>
               {adapter.name} · Dedicated VRAM {size(adapter.dedicated_vram_bytes)}
               {adapter.driver ? ` · Driver ${adapter.driver}` : ''}
             </li>)}
-          </ul> : <p>Display adapters unknown.</p>}
+          </ul> : <p className="message">Display adapters unknown.</p>}
         </div>
       </section>}
     </div>

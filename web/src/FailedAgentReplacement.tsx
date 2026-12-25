@@ -68,18 +68,18 @@ export function FailedAgentReplacement({ id, stageLabel, onChanged }: {
   }
 
   return (
-    <details className="sheet run-form rerun-preview" onToggle={(event) => {
+    <details className="sheet rerun-preview" onToggle={(event) => {
       const expanded = event.currentTarget.open
       if (expanded && !open && !submitting && !started) refreshReview()
       setOpen(expanded)
     }}>
       <summary>Replace failed agent</summary>
-      {open && <section aria-label="Failed agent replacement" className="rerun-results">
+      {open && <section aria-label="Failed agent replacement" className="run-form rerun-results">
         {!loadError && (!review || !inventory) && <p className="message" role="status">Loading replacement details…</p>}
         {loadError && <p className="message" role="alert">Could not load the failed stage or installed models.</p>}
         {failed && <div>
           <p><strong>{stageLabel(failed.stage)}</strong></p>
-          <p className="form-note">{failed.agent_slot.replaceAll('-', ' ')} · {failed.model}</p>
+          <p className="form-note mono-meta">{failed.agent_slot.replaceAll('-', ' ')} · {failed.model}</p>
           <p className="message">The new execution reuses earlier saved stages and draws from this session’s remaining Ollama calls.</p>
         </div>}
         {failed && inventory && 'data' in inventory && (replacements.length ? (

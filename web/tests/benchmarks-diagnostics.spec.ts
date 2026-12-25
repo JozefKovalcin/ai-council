@@ -76,7 +76,7 @@ test('fits narrow viewport in dark mode across new pages and renders benchmark o
 
   await page.setViewportSize({ width: 390, height: 844 })
   await page.goto('/#workflows')
-  await page.getByLabel('Theme').selectOption('dark')
+  await page.getByRole('button', { name: 'Switch to dark mode' }).click()
   await expect(page.getByRole('heading', { name: 'Workflow Editor' })).toBeVisible()
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBe(true)
 

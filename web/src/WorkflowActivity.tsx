@@ -69,14 +69,14 @@ function ActivityStream({ id, stageLabel }: ActivityProps) {
 
   return (
     <section aria-label="Workflow events">
-      {connection === 'failed' && <div className="form-message">
+      {connection === 'failed' && <div className="disclosure-body form-message">
         <p role="alert">Could not load workflow events.</p>
         <button className="button quiet" type="button" onClick={retry}>Retry activity</button>
       </div>}
-      {connection === 'reconnecting' && <p className="message" role="status">Reconnecting to workflow events…</p>}
+      {connection === 'reconnecting' && <p className="disclosure-body message" role="status">Reconnecting to workflow events…</p>}
       {!events.length && (connection === 'loading' || connection === 'open') &&
-        <p className="message" role="status">Loading workflow events…</p>}
-      {!events.length && connection === 'finished' && <p className="message">No saved workflow events.</p>}
+        <p className="disclosure-body message" role="status">Loading workflow events…</p>}
+      {!events.length && connection === 'finished' && <p className="disclosure-body message">No saved workflow events.</p>}
       {events.length > 0 && <ol className="assessment-list">
         {events.map((event) => {
           const dateTime = event.created_at.replace(' ', 'T') + 'Z'
@@ -86,7 +86,7 @@ function ActivityStream({ id, stageLabel }: ActivityProps) {
               <header>
                 <strong>{eventLabels.get(event.kind)}{event.stage && ` · ${stageLabel(event.stage)}`}</strong>
                 {Number.isFinite(timestamp.getTime()) &&
-                  <time className="form-note" dateTime={dateTime}>{timestampFormat.format(timestamp)}</time>}
+                  <time className="form-note mono-meta" dateTime={dateTime}>{timestampFormat.format(timestamp)}</time>}
               </header>
               {(showRevisions || event.status === 'complete') && <p className="form-note">
                 {showRevisions && `Revision ${event.execution_revision}`}
@@ -105,7 +105,7 @@ export function WorkflowActivity({ id, stageLabel, status }: ActivityProps & { s
   const [open, setOpen] = useState(false)
 
   return (
-    <details className="sheet run-form rerun-preview" onToggle={(event) => setOpen(event.currentTarget.open)}>
+    <details className="sheet rerun-preview" onToggle={(event) => setOpen(event.currentTarget.open)}>
       <summary>Workflow activity</summary>
       {open && <ActivityStream key={`${id}:${status ?? ''}`} id={id} stageLabel={stageLabel} />}
     </details>

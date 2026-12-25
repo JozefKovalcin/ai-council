@@ -1207,6 +1207,13 @@ def create_app(database: Path = DATABASE, *, web_build: Path = WEB_BUILD, ollama
     def favicon():
         return Response(status_code=204)
 
+    @app.get("/favicon.svg")
+    def favicon_svg():
+        svg_file = web_build / "favicon.svg"
+        if not svg_file.is_file():
+            return Response(status_code=204)
+        return FileResponse(svg_file, media_type="image/svg+xml")
+
     @app.get("/", response_class=FileResponse)
     def index():
         index_file = web_build / "index.html"

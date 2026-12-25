@@ -184,8 +184,9 @@ export function NewSession({ onStarted }: { onStarted: (id: string) => void }) {
   return (
     <div className="new-session">
       <header className="detail-heading">
+        <p className="eyebrow">Deliberation Setup</p>
         <h2>New session</h2>
-        <p className="message">Draft an implementation prompt or solve a problem with an installed Ollama model.</p>
+        <p className="model-line">Draft an implementation prompt or solve a problem with an installed Ollama model and optional authorized cloud reviewers.</p>
       </header>
       <form className="sheet run-form" onSubmit={(event) => void submit(event)}>
         <fieldset disabled={submitting}>
@@ -193,7 +194,7 @@ export function NewSession({ onStarted }: { onStarted: (id: string) => void }) {
           <textarea id="task" rows={6} required value={task} aria-describedby="task-size"
             aria-invalid={bytes > taskLimit || undefined} onChange={(event) => setTask(event.currentTarget.value)}
             placeholder="Describe the outcome and any constraints." />
-          <p className="form-note" id="task-size">{bytes.toLocaleString()} / 3,000 UTF-8 bytes</p>
+          <p className="form-note mono-meta" id="task-size">{bytes.toLocaleString()} / 3,000 UTF-8 bytes</p>
           <label htmlFor="initial-requirements">Requirements to review (optional)</label>
           <textarea id="initial-requirements" rows={3} value={requirementText} aria-describedby="requirements-limit"
             aria-invalid={!validRequirements || undefined} onChange={(event) => setRequirementText(event.currentTarget.value)} />
@@ -220,7 +221,7 @@ export function NewSession({ onStarted }: { onStarted: (id: string) => void }) {
             </select>
           </label>}
           {!preparing && (
-            <fieldset className="preset-result" aria-labelledby="main-brain-legend">
+            <fieldset className="sub-fieldset" aria-labelledby="main-brain-legend">
               <legend id="main-brain-legend">Main brain &amp; paid council members</legend>
               <div className="form-fields">
                 <label htmlFor="main-brain-provider">Main brain (synthesizer)
@@ -263,13 +264,13 @@ export function NewSession({ onStarted }: { onStarted: (id: string) => void }) {
                   const draft = members[id]
                   const statusText = statusLabels[provider.status] ?? provider.status
                   return (
-                    <div key={id} className="export-actions">
-                      <label>
+                    <div key={id} className="member-row">
+                      <label className="inline-check">
                         <input type="checkbox" checked={draft.enabled}
                           onChange={(event) => updateMember(id, { enabled: event.currentTarget.checked })} />
-                        {' '}Include {provider.display_name} in council
+                        <span>Include {provider.display_name} in council</span>
                       </label>
-                      <span className="form-note">{statusText}</span>
+                      <span className="status" data-status={provider.status === 'available' ? 'available' : 'pending'}>{statusText}</span>
                       {draft.enabled && (
                         <>
                           <label className="sr-only" htmlFor={`member-model-${id}`}>{provider.display_name} model</label>
@@ -290,16 +291,16 @@ export function NewSession({ onStarted }: { onStarted: (id: string) => void }) {
                 })}
               </div>
               {cloudSummary.length > 0 && (
-                <p className="form-note" role="status">
+                <p className="coverage-note" role="status">
                   {cloudSummary.length} cloud {cloudSummary.length === 1 ? 'call' : 'calls'}: {cloudSummary.join(', ')}. Each request requires preview and approval before sending.
                 </p>
               )}
             </fieldset>
           )}
-          {!preparing && <label>
+          {!preparing && <label className="inline-check">
             <input type="checkbox" checked={allowFallback}
               onChange={(event) => setAllowFallback(event.currentTarget.checked)} />
-            {' '}Allow fallback to a smaller local model on memory limit (keeps full context)
+            <span>Allow fallback to a smaller local model on memory limit (keeps full context)</span>
           </label>}
           {!preparing && <ContextPicker />}
           {!preparing && !customRouting && mode === 'hybrid' && (
@@ -311,7 +312,7 @@ export function NewSession({ onStarted }: { onStarted: (id: string) => void }) {
               <button type="button" className="button quiet" onClick={() => setReload((count) => count + 1)}>Reload models</button>
             </div>
           )}
-          {error && <p className="coverage-note stale" role="alert">{error}</p>}
+          {error && <p className="coverage-note stale" data-severity="err" role="alert">{error}</p>}
           <button type="submit" className="button" disabled={!valid || submitting}>
             {preparing ? (submitting ? 'Saving draft…' : 'Prepare requirements')
               : (submitting ? 'Starting…' : (usesCloud ? 'Start hybrid council' : 'Start local council'))}

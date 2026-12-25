@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { providerLabels, useHistoryRequest } from './history'
+import { IconCloudGate } from './components/icons'
 
 type CloudPreview = {
   id: string
@@ -43,17 +44,41 @@ export function CloudReview({ session, stage, elapsed }: { session: string; stag
 
   return (
     <section className="cloud-review" aria-labelledby="cloud-review-title">
-      <h3 id="cloud-review-title">Review {label} payload</h3>
+      <div className="cloud-review-header">
+        <h3 id="cloud-review-title" className="cloud-review-title">
+          <IconCloudGate size={17} />
+          <span>Review {label} payload</span>
+        </h3>
+        {preview && (
+          <span className="status" data-status={approved ? 'complete' : 'pending_authorization'}>
+            {approved ? 'Approved' : 'Approval required'}
+          </span>
+        )}
+      </div>
       {preview ? (
         <>
-          <p className="form-note">{preview.destination} · Request {preview.attempt} of {preview.limit}</p>
-          <p className="form-note">{preview.model}{preview.reasoning_effort && ` · ${preview.reasoning_effort} reasoning effort`}</p>
-          <p className="form-note">Approval expires in {remaining} s.</p>
+          <div className="cloud-review-meta">
+            <span>{preview.destination} · Request {preview.attempt} of {preview.limit}</span>
+            <span className="mono-meta">
+              {preview.model}{preview.reasoning_effort && ` · ${preview.reasoning_effort} reasoning effort`}
+            </span>
+          </div>
+          <div className="consent-timer-row">
+            <p className="form-note">Approval expires in {remaining} s.</p>
+          </div>
+          <progress
+            className="consent-progress"
+            value={remaining}
+            max={preview.expires_after_seconds || 120}
+            aria-label="Approval window remaining"
+          />
           <pre className="plain-text" aria-label={`Exact ${label} payload`} tabIndex={0} dir="ltr">{preview.prompt}</pre>
-          <button type="button" className="button" disabled={submitting || approved || remaining === 0}
-            onClick={() => void approve(preview)}>
-            {approved ? 'Approval recorded' : `Approve and send to ${label}`}
-          </button>
+          <div className="cloud-review-actions">
+            <button type="button" className="button" disabled={submitting || approved || remaining === 0}
+              onClick={() => void approve(preview)}>
+              {approved ? 'Approval recorded' : `Approve and send to ${label}`}
+            </button>
+          </div>
         </>
       ) : result ? (
         <div className="form-message">
@@ -61,7 +86,7 @@ export function CloudReview({ session, stage, elapsed }: { session: string; stag
           <button type="button" className="button quiet" onClick={() => setRetry((count) => count + 1)}>Reload preview</button>
         </div>
       ) : <p className="form-note" role="status">Loading preview…</p>}
-      {error && <p className="coverage-note" role="alert">{error}</p>}
+      {error && <p className="coverage-note" data-severity="err" role="alert">{error}</p>}
     </section>
   )
 }

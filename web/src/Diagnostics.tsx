@@ -97,8 +97,13 @@ export function Diagnostics() {
     <section aria-labelledby="diagnostics-title">
       <header className="detail-heading">
         <div className="detail-meta">
-          <span>Settings & Diagnostics</span>
-          {data && <span>Schema v{data.app.schema_version}</span>}
+          <span>Settings &amp; Diagnostics</span>
+          {data && (
+            <>
+              <span className="meta-sep" aria-hidden="true">·</span>
+              <span className="mono-meta">Schema v{data.app.schema_version}</span>
+            </>
+          )}
         </div>
         <h2 id="diagnostics-title">Diagnostics</h2>
         <p className="model-line">
@@ -111,7 +116,7 @@ export function Diagnostics() {
         </div>
       </header>
 
-      {error && <p className="coverage-note stale" role="alert">{error}</p>}
+      {error && <p className="coverage-note stale" data-severity="err" role="alert">{error}</p>}
       {loading && !data && <p className="message" role="status">Loading diagnostics…</p>}
 
       {data && (

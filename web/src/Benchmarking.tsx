@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
 import type { CloudProviderId, ProvidersResponse } from './history'
 import { providerLabels } from './history'
+import { HashBadge } from './components/HashBadge'
 
 type ArmMeta = {
   arm: 'A' | 'B' | 'C' | 'D' | 'E'
@@ -472,7 +473,8 @@ export function Benchmarking() {
       <header className="detail-heading">
         <div className="detail-meta">
           <span>Evaluation</span>
-          <span>{suite ? suite.version : 'quality-v1'}</span>
+          <span className="meta-sep" aria-hidden="true">·</span>
+          <span className="mono-meta">{suite ? suite.version : 'quality-v1'}</span>
         </div>
         <h2 id="benchmarks-title">Benchmarking</h2>
         <p className="model-line">
@@ -481,7 +483,7 @@ export function Benchmarking() {
         </p>
       </header>
 
-      {error && <p className="coverage-note stale" role="alert">{error}</p>}
+      {error && <p className="coverage-note stale" data-severity="err" role="alert">{error}</p>}
       {statusMessage && <p className="run-progress" role="status">{statusMessage}</p>}
 
       <section className="sheet" aria-labelledby="new-comparison-title">
@@ -594,7 +596,7 @@ export function Benchmarking() {
                 Active comparison · {active.fixture_id} ({active.locale.toUpperCase()})
               </h3>
               <p className="form-note">
-                Prompt SHA-256: <code>{active.prompt_sha256.slice(0, 16)}…</code> · {active.context.toLocaleString()} tokens
+                <HashBadge value={active.prompt_sha256} prefix="Prompt SHA-256:" length={16} /> · {active.context.toLocaleString()} tokens
               </p>
             </div>
             <div className="session-actions">
@@ -643,7 +645,7 @@ export function Benchmarking() {
               </table>
             </div>
 
-            <details className="preset-preview">
+            <details className="sheet preset-preview">
               <summary>Record external arm output (offline evaluation)</summary>
               <form className="run-form" onSubmit={(event) => void recordExternalArm(event)}>
                 <div className="form-fields">

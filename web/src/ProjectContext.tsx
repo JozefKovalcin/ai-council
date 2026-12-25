@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
 import { useHistoryRequest } from './history'
+import { HashBadge } from './components/HashBadge'
 import './ProjectContext.css'
 
 type PathKind = 'file' | 'directory' | 'diff'
@@ -130,7 +131,11 @@ export function ProjectContext() {
 
   return (
     <>
-      <header className="detail-heading"><h2>Project context</h2></header>
+      <header className="detail-heading">
+        <p className="eyebrow">Context Snapshots</p>
+        <h2>Project context</h2>
+        <p className="model-line">Select local files, diffs, or prompts into an immutable SHA-256 pinned snapshot before attaching them to a deliberation.</p>
+      </header>
       <div className="context-grid">
         <section className="sheet context-panel" aria-labelledby="context-files">
           <header className="section-heading"><h3 id="context-files">Project files</h3></header>
@@ -201,7 +206,13 @@ export function ProjectContext() {
       </div>
       {error && <p className="coverage-note stale" role="alert">{error}</p>}
       {currentPreview && <section className="sheet context-panel" aria-labelledby="context-preview">
-        <header className="section-heading"><h3 id="context-preview">Snapshot preview</h3><span className="form-note">{currentPreview.bytes.toLocaleString()} UTF-8 bytes</span></header>
+        <header className="section-heading">
+          <h3 id="context-preview">Snapshot preview</h3>
+          <div className="session-actions">
+            <HashBadge value={currentPreview.sha256} prefix="SHA-256" />
+            <span className="form-note mono-meta">{currentPreview.bytes.toLocaleString()} UTF-8 bytes</span>
+          </div>
+        </header>
         <div className="context-body context-fields">
           {currentPreview.items.map((item) => <div key={item.sha256} className="context-preview-item">
             <h4>{item.path ? showControls(item.path) : 'Pasted prompt'} <small>{item.kind} · {item.bytes.toLocaleString()} B</small></h4>

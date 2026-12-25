@@ -1,0 +1,131 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 360" width="1280" height="360" fill="none">
+  <!-- Base Swiss Warm Paper Canvas -->
+  <rect x="1" y="1" width="1278" height="358" rx="12" fill="#F6F4EF" stroke="#E2DDD3" stroke-width="2"/>
+
+  <!-- Top Technical Header Strip -->
+  <line x1="1" y1="44" x2="1279" y2="44" stroke="#E2DDD3" stroke-width="1"/>
+  <rect x="48" y="18" width="8" height="8" rx="1.5" fill="#C2410C"/>
+  <text x="66" y="26" fill="#78716C" font-family="ui-monospace, 'IBM Plex Mono', 'JetBrains Mono', SFMono-Regular, monospace" font-size="11" font-weight="600" letter-spacing="0.8">
+    AI COUNCIL · LOCAL-FIRST VERIFICATION WORKBENCH
+  </text>
+
+  <!-- Right Header Posture Badge -->
+  <rect x="1054" y="11" width="178" height="22" rx="4" fill="#E8F5F1" stroke="#BDE3D8" stroke-width="1"/>
+  <circle cx="1069" cy="22" r="3.5" fill="#0F766E"/>
+  <text x="1081" y="26" fill="#0F766E" font-family="ui-monospace, 'IBM Plex Mono', 'JetBrains Mono', SFMono-Regular, monospace" font-size="10.5" font-weight="600" letter-spacing="0.4">
+    LOCAL-ONLY · OLLAMA
+  </text>
+
+  <!-- Left Column: Brand Mark & Wordmark -->
+  <g transform="translate(48, 86) scale(1.5)">
+    <rect width="32" height="32" rx="6" fill="#171614"/>
+    <path d="M16 7.5L23.36 20.25H8.64L16 7.5Z" stroke="#F6F4EF" stroke-opacity="0.32" stroke-width="1.35" stroke-linejoin="round"/>
+    <path d="M16 7.5V16M23.36 20.25L16 16M8.64 20.25L16 16" stroke="#F6F4EF" stroke-opacity="0.72" stroke-width="1.5" stroke-linecap="round"/>
+    <circle cx="16" cy="7.5" r="2.25" fill="#F6F4EF"/>
+    <circle cx="23.36" cy="20.25" r="2.25" fill="#F6F4EF"/>
+    <circle cx="8.64" cy="20.25" r="2.25" fill="#F6F4EF"/>
+    <circle cx="16" cy="16" r="3" fill="#EA580C"/>
+  </g>
+
+  <text x="114" y="125" fill="#171614" font-family="-apple-system, BlinkMacSystemFont, 'IBM Plex Sans', 'Inter', 'Segoe UI', sans-serif" font-size="44" font-weight="700" letter-spacing="-1.2">
+    AI Council
+  </text>
+
+  <text x="48" y="176" fill="#171614" font-family="-apple-system, BlinkMacSystemFont, 'IBM Plex Sans', 'Inter', 'Segoe UI', sans-serif" font-size="18.5" font-weight="500">
+    Deterministic multi-agent deliberation workbench.
+  </text>
+  <text x="48" y="203" fill="#57534E" font-family="-apple-system, BlinkMacSystemFont, 'IBM Plex Sans', 'Inter', 'Segoe UI', sans-serif" font-size="15">
+    Six-stage peer review, verbatim citation guards, and SHA-256 evidence.
+  </text>
+
+  <!-- Feature Spec Pills -->
+  <g font-family="ui-monospace, 'IBM Plex Mono', 'JetBrains Mono', SFMono-Regular, monospace" font-size="11.5" font-weight="500" fill="#171614">
+    <rect x="48" y="252" width="114" height="30" rx="4" fill="#FFFFFF" stroke="#E2DDD3"/>
+    <text x="105" y="271" text-anchor="middle">6-Stage DAG</text>
+
+    <rect x="172" y="252" width="144" height="30" rx="4" fill="#FFFFFF" stroke="#E2DDD3"/>
+    <text x="244" y="271" text-anchor="middle">SHA-256 Evidence</text>
+
+    <rect x="326" y="252" width="138" height="30" rx="4" fill="#FFFFFF" stroke="#E2DDD3"/>
+    <text x="395" y="271" text-anchor="middle">Citation Guards</text>
+
+    <rect x="474" y="252" width="128" height="30" rx="4" fill="#FFFFFF" stroke="#E2DDD3"/>
+    <text x="538" y="271" text-anchor="middle">Blinded Evals</text>
+  </g>
+
+  <text x="48" y="314" fill="#78716C" font-family="ui-monospace, 'IBM Plex Mono', 'JetBrains Mono', SFMono-Regular, monospace" font-size="11">
+    Python 3.12 · FastAPI · React 19 · SQLite WAL · Strict CSP · Zero XSS Sinks
+  </text>
+
+  <!-- Right Column: Architectural Deliberation Schematic -->
+  <rect x="680" y="72" width="552" height="244" rx="8" fill="#FFFFFF" stroke="#E2DDD3" stroke-width="1"/>
+  <line x1="680" y1="106" x2="1232" y2="106" stroke="#E2DDD3" stroke-width="1"/>
+
+  <text x="700" y="93" fill="#78716C" font-family="ui-monospace, 'IBM Plex Mono', 'JetBrains Mono', SFMono-Regular, monospace" font-size="10.5" font-weight="600" letter-spacing="0.6">
+    DELIBERATION PIPELINE
+  </text>
+  <text x="1212" y="93" text-anchor="end" fill="#78716C" font-family="ui-monospace, 'IBM Plex Mono', 'JetBrains Mono', SFMono-Regular, monospace" font-size="10.5">
+    SCHEMA v14 · DETERMINISTIC
+  </text>
+
+  <!-- Stage Column 1: Proposals / Cross-Exam / Rebuttal -->
+  <g font-family="-apple-system, BlinkMacSystemFont, 'IBM Plex Sans', 'Inter', sans-serif">
+    <rect x="700" y="126" width="136" height="38" rx="5" fill="#F6F4EF" stroke="#E2DDD3"/>
+    <circle cx="715" cy="145" r="3" fill="#0F766E"/>
+    <text x="726" y="142" fill="#78716C" font-family="ui-monospace, monospace" font-size="9.5">01</text>
+    <text x="743" y="142" fill="#171614" font-size="12" font-weight="600">Proposals</text>
+    <text x="726" y="156" fill="#78716C" font-family="ui-monospace, monospace" font-size="9.5">Multi-agent</text>
+
+    <rect x="700" y="176" width="136" height="38" rx="5" fill="#F6F4EF" stroke="#E2DDD3"/>
+    <circle cx="715" cy="195" r="3" fill="#0F766E"/>
+    <text x="726" y="192" fill="#78716C" font-family="ui-monospace, monospace" font-size="9.5">02</text>
+    <text x="743" y="192" fill="#171614" font-size="12" font-weight="600">Cross-Exam</text>
+    <text x="726" y="206" fill="#78716C" font-family="ui-monospace, monospace" font-size="9.5">Peer audit</text>
+
+    <rect x="700" y="226" width="136" height="38" rx="5" fill="#F6F4EF" stroke="#E2DDD3"/>
+    <circle cx="715" cy="245" r="3" fill="#0F766E"/>
+    <text x="726" y="242" fill="#78716C" font-family="ui-monospace, monospace" font-size="9.5">03</text>
+    <text x="743" y="242" fill="#171614" font-size="12" font-weight="600">Rebuttal</text>
+    <text x="726" y="256" fill="#78716C" font-family="ui-monospace, monospace" font-size="9.5">Gap resolution</text>
+  </g>
+
+  <!-- Orthogonal Connectors Col 1 -> Col 2 -->
+  <path d="M836 145H858V245H836M836 195H880" stroke="#C9C2B5" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M875 191L881 195L875 199" stroke="#C9C2B5" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Stage Column 2: Revision & Synthesis -->
+  <rect x="882" y="152" width="132" height="86" rx="6" fill="#FFF8F5" stroke="#C2410C" stroke-width="1.5"/>
+  <text x="896" y="173" fill="#C2410C" font-family="ui-monospace, monospace" font-size="10" font-weight="600">04–05</text>
+  <text x="896" y="195" fill="#171614" font-family="-apple-system, BlinkMacSystemFont, 'IBM Plex Sans', 'Inter', sans-serif" font-size="14" font-weight="700">Synthesis</text>
+  <text x="896" y="213" fill="#57534E" font-family="-apple-system, BlinkMacSystemFont, 'IBM Plex Sans', 'Inter', sans-serif" font-size="11.5">Revision &amp; prompt</text>
+  <text x="896" y="227" fill="#78716C" font-family="ui-monospace, monospace" font-size="9.5">Schema-validated</text>
+
+  <!-- Connector Col 2 -> Col 3 -->
+  <path d="M1014 195H1050" stroke="#C2410C" stroke-width="1.5" stroke-linecap="round"/>
+  <path d="M1045 191L1051 195L1045 199" stroke="#C2410C" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Stage Column 3: Coverage Inspector -->
+  <rect x="1052" y="126" width="160" height="138" rx="6" fill="#F6F4EF" stroke="#E2DDD3"/>
+  <text x="1066" y="146" fill="#78716C" font-family="ui-monospace, monospace" font-size="9.5" font-weight="600" letter-spacing="0.5">06 · COVERAGE</text>
+  <line x1="1052" y1="156" x2="1212" y2="156" stroke="#E2DDD3" stroke-width="1"/>
+
+  <g font-family="ui-monospace, 'IBM Plex Mono', monospace" font-size="10.5">
+    <text x="1066" y="177" fill="#171614" font-weight="600">R001</text>
+    <text x="1198" y="177" text-anchor="end" fill="#0F766E" font-weight="600">COVERED</text>
+
+    <text x="1066" y="202" fill="#171614" font-weight="600">R002</text>
+    <text x="1198" y="202" text-anchor="end" fill="#0F766E" font-weight="600">COVERED</text>
+
+    <text x="1066" y="227" fill="#57534E">QUOTE</text>
+    <text x="1198" y="227" text-anchor="end" fill="#0F766E" font-weight="600">VERBATIM</text>
+
+    <text x="1066" y="251" fill="#57534E">SHA-256</text>
+    <text x="1198" y="251" text-anchor="end" fill="#C2410C" font-weight="600">PINNED</text>
+  </g>
+
+  <!-- Card Bottom Status Line -->
+  <circle cx="705" cy="294" r="3" fill="#0F766E"/>
+  <text x="716" y="298" fill="#0F766E" font-family="ui-monospace, 'IBM Plex Mono', monospace" font-size="10.5" font-weight="600">
+    6/6 STAGES VERIFIED · ZERO EXTERNAL KEYS REQUIRED
+  </text>
+</svg>
