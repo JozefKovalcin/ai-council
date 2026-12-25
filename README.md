@@ -14,17 +14,18 @@
 **AI Council** is a local-first deliberation engine and web workspace for turning complex engineering tasks into verified implementation prompts and structured reviews. Instead of trusting a single unverified model pass, AI Council orchestrates **independent proposals, schema-validated cross-examination, author rebuttal, targeted revision, synthesis, and requirement coverage verification** across local **Ollama** models and optional subscription-authenticated cloud CLIs (**Codex `0.172.0`/`0.177.4`** live verified, **Gemini CLI `0.74.1`** for Google Cloud/Enterprise accounts, and optional **Claude** / **Kimi** CLI adapters — zero API keys required).
 
 <p align="center">
-  <img src="docs/assets/session-detail.png" alt="AI Council session detail showing full workspace navigation, final prompt export, requirement coverage, and review findings" width="100%" />
+  <img src="docs/assets/session-detail.png" alt="AI Council Swiss workbench session detail showing CouncilLogo navigation, 6-stage deliberation pipeline stepper, final prompt export, 3x2 deliberation provenance, review findings with highlighted spans, and right-side coverage inspector" width="100%" />
 </p>
 
 <p align="center">
-  <img src="docs/assets/new-session-dark.png" alt="AI Council dark-mode New session workspace with workflow templates, model selection, and execution mode" width="100%" />
+  <img src="docs/assets/new-session-dark.png" alt="AI Council Neutral Graphite dark-mode New session workspace with workflow templates, model selection, Main Brain, and paid council members" width="100%" />
 </p>
 
 ---
 
 ## Key Engineering Highlights
 
+- **Forensic Swiss Engineering Workbench UI:** Persistent **Warm Paper** (Light) / **Neutral Graphite** (Dark) theme toggle, custom `CouncilLogo` & monochrome SVG icon set (`favicon.svg`), collapsible sticky **Session Index**, interactive **6-stage Deliberation Pipeline Stepper**, **3×2 Deliberation Provenance** grid, sticky **Coverage Inspector**, and CSP-compliant rendering with zero `dangerouslySetInnerHTML` sinks (strictly attribute-less `<mark>...</mark>` highlights in Review findings rendered as React nodes).
 - **Deterministic SQLite v14 State Machine:** Every completed stage commits immediately to `.council-local/council.sqlite3`. Supports pause, resume, cancel, completed-stage reruns with dependency invalidation, failed-agent replacement, and strict fail-closed cloud attempt accounting.
 - **Anti-Hallucination Citation Guards:** Cross-examination findings, rebuttals, and final coverage assessments are validated against strict JSON schemas, reject duplicate JSON keys, and require **contiguous verbatim quotes** from the task or proposals before a checkpoint is accepted.
 - **Versioned Requirements & SHA-256 File Evidence:** Author or extract requirements (`R001`, `R002`, ...) with immutable revisions, stale-stage detection, revision diffs, and project-local file evidence backed by full-file SHA-256 drift checks.
@@ -82,7 +83,7 @@ Open **`http://127.0.0.1:8765/`** in your browser.
 | `#dashboard` | **Dashboard** | Track active runs, failed sessions, drafts awaiting review, and recent completions. |
 | `#new` | **New session** | Enter a task (up to 3,000 UTF-8 bytes), pick a template, Ollama model, context (`8,192`/`16,384`), opt-in fallback, **Main Brain**, paid council members, or preview built-in presets. |
 | `#workflows` | **Workflow Editor** | Build, validate, preview, and run custom DAG workflows (`preset: "custom"`) with explicit call/time limits and cycle checking. |
-| `#session/<id>` | **Session detail** | Watch live SSE output, **Pause** / **Resume** / **Cancel**, inspect pinned `Agent catalog r<N>`, review findings/rebuttals/coverage, manage **Requirements** & **Evidence**, **Preview stage rerun**, **Replace failed agent**, copy prompt, and export (`md`/`txt`/`json`). |
+| `#session/<id>` | **Session detail** | Inspect the interactive **6-stage Pipeline Stepper**, **3×2 Deliberation Provenance** grid, sticky **Coverage Inspector**, **Overview / Deliberation / Requirements / Evidence** tabs, live SSE output, **Pause** / **Resume** / **Cancel**, pinned `Agent catalog r<N>`, review findings/rebuttals, **Preview stage rerun**, **Replace failed agent**, copy prompt, and export (`md`/`txt`/`json`). |
 | `#context` | **Project context** | Browse local files, exclude secrets automatically, preview diffs/prompts, and save frozen snapshots (explicitly flagged before hybrid cloud use). |
 | `#models` | **Models** | Inspect installed local models, host RAM/VRAM, 8K/16K capacity status (measured RX 9070 XT vs. estimates), smoke-test settings, and confirmed pull/remove/unload actions. |
 | `#agents` | **Agents** | Edit, duplicate, and import/export revisioned role catalogs whose customized instructions, models, timeouts, retries, and generation options apply directly to new sessions. |
@@ -228,9 +229,9 @@ See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for measured throughput, cold/warm 
 
 | Check | Command | Current Result |
 | --- | --- | --- |
-| Core unit suite | `.\.venv\Scripts\python.exe -m unittest discover -s tests -q` | **247 OK** (2 skipped: PS7 / POSIX) |
+| Core unit suite | `.\.venv\Scripts\python.exe -m unittest discover -s tests -q` | **248 OK** (2 skipped: PS7 / POSIX) |
 | Web API & security suite | `.\.venv\Scripts\python.exe -m unittest discover -s tests/web -q` | **74 OK** |
-| Platform & manifest suite | `.\.venv\Scripts\python.exe -m unittest discover -s tests/platform -q` | **17 OK** |
+| Platform & manifest suite | `.\.venv\Scripts\python.exe -m unittest discover -s tests/platform -q` | **18 OK** |
 | LLM eval regression gate | `.\.venv\Scripts\python.exe evals/run_evals.py` | **46/46 PASS (100%)** |
 | Frontend typecheck & build | `npm --prefix web run build` | **exit 0** (`tsc --noEmit` + Vite) |
 | Chrome Playwright E2E | See PowerShell 5.1 command in [docs/TESTING.md](docs/TESTING.md) | **28/28 PASS** |
